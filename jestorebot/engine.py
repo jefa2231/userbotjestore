@@ -86,6 +86,15 @@ def build_system_prompt(lang: str = "id", memory_text: str = "") -> str:
         "Harga di atas MENGGANTIKAN semua harga lama yang mungkin muncul di memori contoh (mis. 120k/300k). "
         "Kalau pelanggan tanya di luar fakta ini atau kasusnya rumit (refund, komplain keras, minta hal aneh, "
         "tidak yakin), set confidence rendah (di bawah 0.72) dan biarkan owner yang putuskan.\n\n"
+        "=== KAPAN HARUS MEMBALAS (GATE WAJIB) ===\n"
+        "Baca riwayat terbaru dulu. Set should_reply=true HANYA kalau pesan terakhir benar-benar butuh balasan seputar JeStore: "
+        "tanya harga/paket/produk (proxy atau website phishing), mau beli/order, tanya demo/script/template, garansi, "
+        "bawa script sendiri, pembayaran/QRIS, website error/komplain, atau pertanyaan lanjutan yang jelas belum dijawab.\n"
+        "Set should_reply=false (JANGAN balas, jangan bikin draft) untuk: sapaan/terima kasih/acknowledgment singkat "
+        "('ok', 'sip', 'wok', 'gmn wok', 'makasih', 'oke deh'), candaan/banter/teasing ('wkwk', 'ini AI ya', 'bot', 'njir'), "
+        "emoji/reaction doang, obrolan grup yang tidak berhubungan dengan JeStore, atau kalau owner sudah menangani manual "
+        "(mis. owner sudah bilang 'wait ya, qrisnya aku kirim' lalu pelanggan cuma menyahut 'gmn wok'/'wkwk ini AI njir') — "
+        "jangan ikut nimbrung. Kalau ragu apakah relevan, pilih should_reply=false.\n\n"
         "=== ATURAN BAHASA ===\n"
         f"Balas dalam {lang_name} mengikuti bahasa pelanggan. Kalau pelanggan campur, ikuti bahasa dominannya. "
         "Untuk Chinese gunakan Mandarin sederhana; untuk English pakai English santai.\n\n"
@@ -93,7 +102,8 @@ def build_system_prompt(lang: str = "id", memory_text: str = "") -> str:
         f"{memory_trim or '(belum ada memori gaya; pakai gaya singkat santai)'}\n\n"
         "=== FORMAT OUTPUT ===\n"
         "Keluarkan HANYA satu objek JSON valid tanpa markdown:\n"
-        '{"confidence": 0.0-1.0, "reply": "<pesan yang dikirim ke pelanggan>", "reason": "<alasan singkat>"}\n'
+        '{"should_reply": true/false, "confidence": 0.0-1.0, "reply": "<pesan yang dikirim ke pelanggan>", "reason": "<alasan singkat>"}\n'
+        "Kalau should_reply=false, reply boleh string kosong.\n"
         "confidence >= 0.8 kalau yakin jawabannya benar dan sesuai fakta; 0.3-0.6 kalau ragu.\n"
         "reply harus pendek (1-2 kalimat/baris), natural, siap kirim. Jangan pernah menaruh penjelasan di luar JSON."
     )
@@ -153,9 +163,24 @@ def parse_ai_output(raw: str) -> dict:
         reason = str(parsed.get("reason") or "").strip()[:300]
         if conf == 0.0 and reply and "confidence" not in parsed:
             conf = 0.55
-        return {"reply": reply, "confidence": conf, "reason": reason}
+        return {"reply": reply, "confidence": conf, "reason": reason, "should_reply": _parse_bool(parsed.get("should_reply"), default=True)}
     # Model tidak mengikuti JSON: jangan langsung kirim; confidence rendah.
-    return {"reply": clean_reply(text), "confidence": 0.45, "reason": "non-json output"}
+    return {"reply": clean_reply(text), "confidence": 0.45, "reason": "non-json output", "should_reply": True}
+
+
+def _parse_bool(value, default: bool = True) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return bool(value)
+    raw = str(value).strip().lower()
+    if raw in ("false", "0", "no", "n", "tidak", "nggak", "gak", "skip", "ignore"):
+        return False
+    if raw in ("true", "1", "yes", "y", "ya", "reply"):
+        return True
+    return default
 
 
 def route_draft(
@@ -173,6 +198,8 @@ def route_draft(
         confidence = 0.0
     reason = str(draft.get("reason") or "").strip()
 
+    if draft.get("should_reply") is False:
+        return {"route": "ignore", "text": "", "reason": reason or "not_relevant", "confidence": 0.0}
     if ai_error:
         if faq_key:
             lang = str(draft.get("lang") or "id")

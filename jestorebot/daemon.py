@@ -353,6 +353,9 @@ class AutoReplyDaemon:
             max_chars=cfgmod.MAX_REPLY_CHARS,
             ai_error=ai_error,
         )
+        if decision["route"] == "ignore":
+            self.log(f"diabaikan (tidak relevan) chat={chat_id} reason={decision.get('reason', '')[:80]}")
+            return
         if decision["route"] == "send":
             await self._send_to_chat(chat_id, decision["text"])
             self.log(f"auto-reply terkirim chat={chat_id} lang={lang} conf={decision.get('confidence', 0):.2f}")

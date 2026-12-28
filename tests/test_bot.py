@@ -91,6 +91,11 @@ class EngineAndFaqTests(unittest.TestCase):
         self.assertIn("40.000", down_faq["text"])
         down_unknown = engine.route_draft({"reply": "holding", "confidence": 0.0, "lang": "id"}, None, ai_error=True)
         self.assertEqual(down_unknown["route"], "approval")
+        ignored = engine.route_draft({"reply": "", "confidence": 0.0, "should_reply": False, "reason": "banter"}, None)
+        self.assertEqual(ignored["route"], "ignore")
+        parsed_skip = engine.parse_ai_output('{"should_reply": false, "confidence": 0.0, "reply": "", "reason": "bukan jualan"}')
+        self.assertFalse(parsed_skip["should_reply"])
+        self.assertEqual(engine.parse_ai_output('{"confidence": 0.9, "reply": "ok", "reason": "x"}')["should_reply"], True)
 
 
 class StoreTests(unittest.TestCase):
@@ -400,6 +405,19 @@ class DaemonTests(unittest.TestCase):
         asyncio.run(scenario())
         self.assertEqual(self.client.sent, [])
         self.assertIsNotNone(self.store.pause_status(555))
+
+    def test_non_relevant_banter_is_ignored_without_send_or_approval(self):
+        self.ai.raw = '{"should_reply": false, "confidence": 0.0, "reply": "", "reason": "cuma candaan, owner sudah handle qris"}'
+        async def scenario():
+            await self._send(FakeEvent(555, "wkwk ini AI njir", msg_id=1))
+            await asyncio.sleep(0.08)
+        asyncio.run(scenario())
+        self.assertEqual(self.client.sent, [])
+        self.assertEqual(self.approval.requests, [])
+        self.assertEqual(self.store.list_approvals(), [])
+        self.assertIn("should_reply", self.ai.prompts[0])
+        self.assertIn("KAPAN HARUS MEMBALAS", self.ai.prompts[0])
+        self.assertIn("owner sudah menangani manual", self.ai.prompts[0])
 
     def test_low_confidence_creates_approval_not_send(self):
         self.ai.raw = '{"confidence": 0.4, "reply": "mungkin 40rb", "reason": "ragu"}'
