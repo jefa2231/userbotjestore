@@ -369,7 +369,7 @@ class AutoReplyDaemon:
         corrections = self.store.recent_corrections(20)
         reseller_examples = self.store.similar_reseller_examples(question, limit=8) if reseller_chat else None
         audience = "reseller" if reseller_chat else ("group" if chat_id < 0 else "retail")
-        owner_examples = self.store.similar_owner_examples(audience, question, limit=6) if not reseller_chat else None
+        owner_examples = self.store.similar_owner_examples(audience, question, limit=6, chat_id=chat_id) if not reseller_chat else None
         catalog_mod.ensure_catalog(self.data_dir)
         catalog = catalog_mod.load_catalog(self.data_dir)
         system = engine.build_system_prompt(lang, memory, catalog=catalog)
@@ -518,6 +518,7 @@ class AutoReplyDaemon:
             chat_ids=allowed,
         )
         harvested = await self._harvest_reseller_examples()
+        imported = await self._import_history_examples()
         profile = ub.learn_from_db(
             self.data_dir / ub._DB_NAME,
             self.memory_path,
@@ -528,7 +529,7 @@ class AutoReplyDaemon:
             f"learn selesai: new_messages={stats.get('new_messages', 0)} "
             f"pairs={counts.get('qa_pairs', 0)} chats={counts.get('chats', 0)}"
         )
-        return {"stats": stats, "profile": profile, "reseller_examples": harvested}
+        return {"stats": stats, "profile": profile, "reseller_examples": harvested, "owner_examples_imported": imported}
 
     async def _import_history_examples(self) -> int:
         """Impor contoh balasan manual owner dari history.sqlite3 (semua chat yang diizinkan)."""

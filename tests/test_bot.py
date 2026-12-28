@@ -559,6 +559,13 @@ class DaemonTests(unittest.TestCase):
         self.assertTrue(any(e["audience"] == "group" and "40rb" in e["answer"] for e in self.store.owner_examples()))
         self.assertTrue(any(e["audience"] == "reseller" and "nanti aku cek" in e["answer"] for e in self.store.owner_examples()))
 
+    def test_similar_owner_examples_prefers_same_chat(self):
+        self.store.add_owner_example(111, "harga proxy 1 bulan berapa ya kak", "300rb ya kak", "retail", 10.0)
+        self.store.add_owner_example(222, "harga proxy 1 bulan berapa ya kak", "300rb ya kak", "retail", 20.0)
+        got = self.store.similar_owner_examples("retail", "harga proxy 1 bulan berapa", limit=1, chat_id=111)
+        self.assertEqual(len(got), 1)
+        self.assertEqual(int(got[0]["chat_id"]), 111)
+
     def test_approval_send_callback_sends_as_userbot(self):
         async def scenario():
             await self.daemon._send_to_chat(555, "halo kak")

@@ -324,7 +324,7 @@ class StateStore:
             finally:
                 conn.close()
 
-    def similar_owner_examples(self, audience: str, query: str, limit: int = 6) -> list[dict]:
+    def similar_owner_examples(self, audience: str, query: str, limit: int = 6, chat_id: int | None = None) -> list[dict]:
         import difflib
         q = " ".join(str(query or "").lower().split())
         if not q:
@@ -333,13 +333,14 @@ class StateStore:
             conn = self._connect()
             try:
                 rows = conn.execute(
-                    "SELECT audience, question, answer FROM owner_examples WHERE audience=? ORDER BY id DESC LIMIT 1500",
+                    "SELECT chat_id, audience, question, answer FROM owner_examples WHERE audience=? ORDER BY id DESC LIMIT 12000",
                     (str(audience or "retail"),),
                 ).fetchall()
             finally:
                 conn.close()
         scored = []
         q_words = set(q.split())
+        target_chat = int(chat_id) if chat_id is not None else None
         for row in rows:
             candidate = " ".join(str(row["question"] or "").lower().split())
             if not candidate:
@@ -348,6 +349,8 @@ class StateStore:
             c_words = set(candidate.split())
             if q_words and c_words:
                 ratio = max(ratio, len(q_words & c_words) / max(1, len(q_words | c_words)))
+            if target_chat is not None and int(row["chat_id"] or 0) == target_chat:
+                ratio += 0.08  # utamakan contoh dari chat yang sama
             if ratio >= 0.34:
                 scored.append((ratio, dict(row)))
         scored.sort(key=lambda x: x[0], reverse=True)
@@ -379,7 +382,7 @@ class StateStore:
             finally:
                 conn.close()
 
-    def import_history_examples(self, history_db_path, allowed_chat_ids, reseller_ids=frozenset(), max_pairs_per_chat: int = 400) -> int:
+    def import_history_examples(self, history_db_path, allowed_chat_ids, reseller_ids=frozenset(), max_pairs_per_chat: int = 5000) -> int:
         """Impor pasangan pesan masuk -> balasan manual owner dari history.sqlite3."""
         import sqlite3 as _sqlite3
         from pathlib import Path as _Path
