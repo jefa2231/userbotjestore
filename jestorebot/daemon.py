@@ -542,9 +542,8 @@ class AutoReplyDaemon:
             src = _sq.connect(str(history_db), timeout=10)
             try:
                 for (cid,) in src.execute("SELECT DISTINCT chat_id FROM chats").fetchall():
-                    cid = int(cid)
-                    if cid > 0 or cid in cfgmod.ALLOWED_GROUP_IDS:
-                        allowed.add(cid)
+                    if int(cid) != 0:
+                        allowed.add(int(cid))
             finally:
                 src.close()
         except Exception:

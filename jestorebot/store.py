@@ -383,7 +383,7 @@ class StateStore:
                 conn.close()
 
     def import_history_examples(self, history_db_path, allowed_chat_ids, reseller_ids=frozenset(), max_pairs_per_chat: int = 5000) -> int:
-        """Impor pasangan pesan masuk -> balasan manual owner dari history.sqlite3."""
+        """Impor pasangan pesan masuk -> balasan manual owner dari history.sqlite3 (streaming)."""
         import sqlite3 as _sqlite3
         from pathlib import Path as _Path
         if not _Path(history_db_path).exists():
@@ -391,61 +391,63 @@ class StateStore:
         allowed = {int(x) for x in allowed_chat_ids}
         reseller = {int(x) for x in reseller_ids}
         src = _sqlite3.connect(str(history_db_path), timeout=15)
-        try:
-            rows = src.execute(
-                "SELECT chat_id, message_id, date, is_outgoing, text FROM messages WHERE text != '' ORDER BY chat_id, date, message_id"
-            ).fetchall()
-        finally:
-            src.close()
-        pairs: list[tuple[int, str, str, float]] = []
-        current_chat = None
-        pending: list[str] = []
-        chat_pairs: list[tuple[int, str, str, float]] = []
-        def flush_chat():
-            nonlocal chat_pairs
-            if chat_pairs:
-                pairs.extend(chat_pairs[-int(max_pairs_per_chat):])
-            chat_pairs = []
-        for chat_id, _mid, date, is_out, text in rows:
-            cid = int(chat_id)
-            if cid not in allowed:
-                continue
-            if cid != current_chat:
-                flush_chat()
-                current_chat = cid
-                pending = []
-            txt = str(text or "").strip()
-            if not txt:
-                continue
-            if int(is_out or 0) == 1:
-                if pending:
-                    question = "\n".join(pending[-3:]).strip()
-                    if question and len(txt) >= 2:
-                        aud = "reseller" if cid in reseller else ("group" if cid < 0 else "retail")
-                        chat_pairs.append((cid, question, txt, float(date or 0)))
-                    pending = []
-            else:
-                pending.append(txt)
-                if len(pending) > 5:
-                    del pending[:-5]
-        flush_chat()
+        dst = self._connect()
         added = 0
-        with self._lock:
-            conn = self._connect()
-            try:
-                for cid, q, a, ts in pairs:
-                    aud = "reseller" if cid in reseller else ("group" if cid < 0 else "retail")
-                    cur = conn.execute(
+        try:
+            current_chat = None
+            pending: list[str] = []
+            chat_pairs: list[tuple[str, str, float]] = []
+
+            def flush_chat():
+                nonlocal added, chat_pairs
+                if not chat_pairs:
+                    return
+                for q, a, ts in chat_pairs[-int(max_pairs_per_chat):]:
+                    aud = "reseller" if int(current_chat) in reseller else ("group" if int(current_chat) < 0 else "retail")
+                    cur = dst.execute(
                         "INSERT OR IGNORE INTO owner_examples(chat_id, audience, question, answer, created_at) VALUES(?,?,?,?,?)",
-                        (cid, aud, q[:1200], a[:1200], ts or _now(None)),
+                        (int(current_chat), aud, q[:1200], a[:1200], ts or _now(None)),
                     )
                     added += cur.rowcount
-                conn.commit()
-            finally:
-                conn.close()
+                chat_pairs = []
+
+            cur_rows = src.execute(
+                "SELECT chat_id, message_id, date, is_outgoing, text FROM messages WHERE text != '' ORDER BY chat_id, date, message_id"
+            )
+            for chat_id, _mid, date, is_out, text in cur_rows:
+                cid = int(chat_id)
+                if cid not in allowed:
+                    continue
+                if cid != current_chat:
+                    flush_chat()
+                    current_chat = cid
+                    pending = []
+                txt = str(text or "").strip()
+                if not txt:
+                    continue
+                if int(is_out or 0) == 1:
+                    if pending:
+                        question = "\n".join(pending[-3:]).strip()
+                        if question and len(txt) >= 2:
+                            chat_pairs.append((question, txt, float(date or 0)))
+                        pending = []
+                else:
+                    pending.append(txt)
+                    if len(pending) > 5:
+                        del pending[:-5]
+            flush_chat()
+            dst.commit()
+        finally:
+            try:
+                dst.close()
+            except Exception:
+                pass
+            try:
+                src.close()
+            except Exception:
+                pass
         return added
 
-    # --- corrections ----------------------------------------------------
     def add_correction(self, question: str, corrected_text: str, now: float | None = None) -> int:
         with self._lock:
             conn = self._connect()
