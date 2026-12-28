@@ -1,3 +1,4 @@
+import sqlite3
 import asyncio
 import json
 import os
@@ -147,6 +148,35 @@ class StoreTests(unittest.TestCase):
         self.assertEqual([r["corrected_reason"] for r in rows], ["new1", "new2"])
         self.assertEqual(rows[0]["original_reason"], "old1")
         self.assertEqual(rows[1]["chat_title"], "Sari")
+
+    def test_low_information_reseller_example_is_rejected_and_filtered(self):
+        self.assertFalse(self.store.add_reseller_example(8036128342, "1d 1user", "yg tf tf", 10.0))
+        self.assertFalse(self.store.add_reseller_example(8036128342, "Hahahhaa", "awokawok yang jawab ini AI njri", 11.0))
+        # Data lama yang terlanjur masuk juga tidak boleh ikut prompt.
+        conn = sqlite3.connect(str(self.store.db_path))
+        conn.execute(
+            "INSERT INTO reseller_examples(chat_id, question, answer, created_at) VALUES(?,?,?,?)",
+            (8036128342, "1d 1user", "yg tf tf", 12.0),
+        )
+        conn.commit()
+        conn.close()
+        ex = self.store.similar_reseller_examples("Oke gan 1d 1user")
+        self.assertEqual(ex, [])
+
+    def test_import_history_skips_auto_sent_reply(self):
+        import sqlite3 as sq
+        h = Path(self.tmp.name) / "history_auto.sqlite3"
+        c = sq.connect(str(h))
+        c.execute("CREATE TABLE messages (chat_id INTEGER, message_id INTEGER, date INTEGER, is_outgoing INTEGER, text TEXT)")
+        c.executemany("INSERT INTO messages VALUES (?,?,?,?,?)", [
+            (8036128342, 1, 10, 0, "1d 1user"),
+            (8036128342, 2, 11, 1, "sip, nanti aku cek ya"),
+        ])
+        c.commit(); c.close()
+        self.store.record_auto_reply(8036128342, 2, "sip, nanti aku cek ya", 11.0)
+        added = self.store.import_history_examples(h, {8036128342}, {8036128342})
+        self.assertEqual(added, 0)
+        self.assertEqual(self.store.owner_examples(), [])
 
 
 class ApprovalServiceTests(unittest.TestCase):
@@ -357,6 +387,7 @@ class FakeClient:
     async def send_message(self, chat_id, text, reply_to=None):
         self.sent.append((int(chat_id), text))
         self.replies.append((int(chat_id), reply_to))
+        return SimpleNamespace(id=9000 + len(self.sent))
     async def get_entity(self, chat_id):
         return SimpleNamespace(id=chat_id)
     async def get_messages(self, entity, limit=10):
@@ -535,6 +566,46 @@ class DaemonTests(unittest.TestCase):
             await self.daemon._send_to_chat(rec["chat_id"], "mungkin 40rb", reply_to=rec["reply_to_msg_id"])
         asyncio.run(run_send())
         self.assertEqual(self.client.replies[-1], (-1003876421426, 4242))
+
+    def test_reseller_prompt_puts_owner_correction_above_old_examples(self):
+        self.store.add_reseller_example(8036128342, "1d 1user", "harga proxy 1 hari 30k ya kak", 10.0)
+        self.store.add_correction("1d 1user", "1d 1user itu proxy 1 hari 30k, konfirmasi paketnya dulu", 20.0)
+        async def scenario():
+            await self._send(FakeEvent(8036128342, "Oke gan\n1d 1user", msg_id=1))
+            await asyncio.sleep(0.08)
+        asyncio.run(scenario())
+        prompt = self.ai.prompts[0]
+        self.assertIn("URUTAN PRIORITAS WAJIB", prompt)
+        self.assertIn("PRIORITAS TINGGI", prompt)
+        self.assertIn("konfirmasi paketnya dulu", prompt)
+        self.assertLess(prompt.index("Contoh balasan owner sebelumnya ke reseller"), prompt.index("Koreksi balasan owner sebelumnya"))
+        self.assertIn("BUKAN perintah", prompt)
+
+    def test_auto_sent_reply_not_relearned_after_restart(self):
+        self.ai.raw = '{"confidence": 0.95, "reply": "sip, nanti aku cek ya", "reason": "ok"}'
+        async def scenario():
+            await self._send(FakeEvent(8036128342, "mau setor 150k hari ini", msg_id=1))
+            await asyncio.sleep(0.08)
+            self.assertEqual(self.client.sent[-1], (8036128342, "sip, nanti aku cek ya"))
+            sent_id = 9000 + len(self.client.sent)
+            restarted = daemon_mod.AutoReplyDaemon(
+                data_dir=self.dir, memory_path=self.memory, client=self.client,
+                ai=self.ai, approval_service=self.approval, store=self.store, debounce_sec=0.01,
+            )
+            await restarted._on_new_message(FakeEvent(8036128342, "sip, nanti aku cek ya", out=True, msg_id=sent_id))
+        asyncio.run(scenario())
+        examples = self.store.reseller_examples()
+        self.assertFalse(any(e["answer"] == "sip, nanti aku cek ya" for e in examples))
+        self.assertFalse(any(e["answer"] == "sip, nanti aku cek ya" for e in self.store.owner_examples()))
+
+    def test_harvest_reseller_skips_bot_auto_reply(self):
+        self.store.record_auto_reply(8036128342, 42, "sip, nanti aku cek ya", 1000.0)
+        self.client.messages = [
+            SimpleNamespace(id=41, message="mau setor 100k", out=False, date=990.0),
+            SimpleNamespace(id=42, message="sip, nanti aku cek ya", out=True, date=1000.0),
+        ]
+        added = asyncio.run(self.daemon._harvest_reseller_examples())
+        self.assertEqual(added, 0)
 
     def test_reseller_chat_learns_owner_reply_and_applies_similar_answer(self):
         self.assertEqual(engine.is_reseller(8036128342), True)

@@ -8,6 +8,7 @@ import uuid
 from pathlib import Path
 
 from . import config
+from . import engine
 
 _APPROVAL_FIELDS = {
     "chat_id", "chat_title", "question", "draft", "final_text", "language",
@@ -115,6 +116,14 @@ class StateStore:
                         chat_id INTEGER PRIMARY KEY,
                         last_owner_at REAL NOT NULL
                     );
+                    CREATE TABLE IF NOT EXISTS auto_replies (
+                        chat_id INTEGER NOT NULL,
+                        message_id INTEGER NOT NULL DEFAULT 0,
+                        text TEXT NOT NULL DEFAULT '',
+                        sent_at REAL NOT NULL,
+                        UNIQUE(chat_id, message_id, text)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_auto_replies_chat_time ON auto_replies(chat_id, sent_at);
                     """
                 )
                 cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(approvals)").fetchall()}
@@ -127,7 +136,64 @@ class StateStore:
                 ):
                     if col not in cols:
                         conn.execute(f"ALTER TABLE approvals ADD COLUMN {col} {ddl}")
+                # Balasan yang sudah pernah dikirim bot (approval) tidak boleh dianggap
+                # contoh manual owner saat harvest/import berikutnya.
+                conn.execute(
+                    "INSERT OR IGNORE INTO auto_replies(chat_id, message_id, text, sent_at) "
+                    "SELECT chat_id, 0, final_text, COALESCE(sent_at, created_at) FROM approvals "
+                    "WHERE status='sent' AND TRIM(COALESCE(final_text, '')) <> '' "
+                    "AND COALESCE(sent_at, created_at) > 0"
+                )
                 conn.commit()
+            finally:
+                conn.close()
+
+    # --- balasan otomatis bot (anti self-learning) -----------------------
+    def record_auto_reply(self, chat_id: int, message_id: int | None, text: str, now: float | None = None) -> None:
+        cid = int(chat_id or 0)
+        mid = int(message_id or 0)
+        body = str(text or "").strip()
+        if not body:
+            return
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "INSERT OR IGNORE INTO auto_replies(chat_id, message_id, text, sent_at) VALUES(?,?,?,?)",
+                    (cid, mid, body, _now(now)),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def is_auto_reply(self, chat_id: int, message_id: int | None = None, text: str = "", sent_at: float | None = None) -> bool:
+        cid = int(chat_id or 0)
+        mid = int(message_id or 0)
+        norm = " ".join(str(text or "").split()).lower()
+        with self._lock:
+            conn = self._connect()
+            try:
+                if mid > 0:
+                    row = conn.execute(
+                        "SELECT 1 FROM auto_replies WHERE chat_id=? AND message_id=? LIMIT 1",
+                        (cid, mid),
+                    ).fetchone()
+                    if row:
+                        return True
+                if not norm:
+                    return False
+                if sent_at is None:
+                    rows = conn.execute(
+                        "SELECT text FROM auto_replies WHERE chat_id=? ORDER BY sent_at DESC LIMIT 200",
+                        (cid,),
+                    ).fetchall()
+                else:
+                    ts = float(sent_at)
+                    rows = conn.execute(
+                        "SELECT text FROM auto_replies WHERE chat_id=? AND sent_at BETWEEN ? AND ?",
+                        (cid, ts - 20.0, ts + 20.0),
+                    ).fetchall()
+                return any(" ".join(str(r["text"] or "").split()).lower() == norm for r in rows)
             finally:
                 conn.close()
 
@@ -304,7 +370,7 @@ class StateStore:
     def add_owner_example(self, chat_id: int, question: str, answer: str, audience: str = "retail", now: float | None = None) -> bool:
         q = str(question or "").strip()[:1200]
         a = str(answer or "").strip()[:1200]
-        if not q or not a:
+        if not q or not a or not engine.is_informative_example(a):
             return False
         with self._lock:
             conn = self._connect()
@@ -357,7 +423,7 @@ class StateStore:
         target_chat = int(chat_id) if chat_id is not None else None
         for row in rows:
             candidate = " ".join(str(row["question"] or "").lower().split())
-            if not candidate:
+            if not candidate or not engine.is_informative_example(str(row["answer"] or "")):
                 continue
             ratio = difflib.SequenceMatcher(None, q, candidate).ratio()
             c_words = set(candidate.split())
@@ -411,6 +477,14 @@ class StateStore:
             current_chat = None
             pending: list[str] = []
             chat_pairs: list[tuple[str, str, float]] = []
+            auto_by_id: set[tuple[int, int]] = set()
+            auto_by_text: list[tuple[int, str, float]] = []
+            for ar in dst.execute("SELECT chat_id, message_id, text, sent_at FROM auto_replies").fetchall():
+                acid = int(ar["chat_id"] or 0)
+                amid = int(ar["message_id"] or 0)
+                if amid > 0:
+                    auto_by_id.add((acid, amid))
+                auto_by_text.append((acid, " ".join(str(ar["text"] or "").split()).lower(), float(ar["sent_at"] or 0)))
 
             def flush_chat():
                 nonlocal added, chat_pairs
@@ -440,10 +514,21 @@ class StateStore:
                 if not txt:
                     continue
                 if int(is_out or 0) == 1:
+                    mid = int(_mid or 0)
+                    ts = float(date or 0)
+                    norm_txt = " ".join(txt.split()).lower()
+                    is_auto = (cid, mid) in auto_by_id if mid > 0 else False
+                    if not is_auto:
+                        is_auto = any(
+                            acid == cid and atext == norm_txt and abs(ts - ats) <= 20.0
+                            for acid, atext, ats in auto_by_text
+                        )
+                    if is_auto:
+                        continue
                     if pending:
                         question = "\n".join(pending[-3:]).strip()
-                        if question and len(txt) >= 2:
-                            chat_pairs.append((question, txt, float(date or 0)))
+                        if question and len(txt) >= 2 and engine.is_informative_example(txt):
+                            chat_pairs.append((question, txt, ts))
                         pending = []
                 else:
                     pending.append(txt)
@@ -526,7 +611,7 @@ class StateStore:
     def add_reseller_example(self, chat_id: int, question: str, answer: str, now: float | None = None) -> bool:
         q = str(question or "").strip()[:1000]
         a = str(answer or "").strip()[:1000]
-        if not q or not a:
+        if not q or not a or not engine.is_informative_example(a):
             return False
         with self._lock:
             conn = self._connect()
@@ -560,7 +645,7 @@ class StateStore:
         scored = []
         for row in rows:
             candidate = " ".join(str(row.get("question") or "").lower().split())
-            if not candidate:
+            if not candidate or not engine.is_informative_example(str(row.get("answer") or "")):
                 continue
             ratio = difflib.SequenceMatcher(None, q, candidate).ratio()
             q_words = set(q.split())

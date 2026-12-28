@@ -319,7 +319,10 @@ class AutoReplyDaemon:
         # Aktivitas keluar juga memperpanjang jeda.
         self.store.touch_chat(chat_id, now)
         auto = self._auto_sent.get(chat_id)
+        msg_id = int(getattr(event, "id", 0) or getattr(getattr(event, "message", None), "id", 0) or 0)
         is_auto = bool(auto and auto[0] == text.strip() and now - auto[1] < 180)
+        if not is_auto and self.store.is_auto_reply(chat_id, msg_id, text, now):
+            is_auto = True
         if is_auto:
             return
         if not text.strip() or engine.is_disapprove_command(text) or not self._is_target_chat(chat_id, is_private):
@@ -447,8 +450,14 @@ class AutoReplyDaemon:
         kwargs = {}
         if reply_to:
             kwargs["reply_to"] = int(reply_to)
-        await self.client.send_message(int(chat_id), str(text), **kwargs)
-        self._auto_sent[int(chat_id)] = (str(text).strip(), time.time())
+        sent = await self.client.send_message(int(chat_id), str(text), **kwargs)
+        sent_id = getattr(sent, "id", 0) or 0
+        now = time.time()
+        self._auto_sent[int(chat_id)] = (str(text).strip(), now)
+        try:
+            self.store.record_auto_reply(int(chat_id), sent_id, str(text), now)
+        except Exception:
+            pass
 
     async def _recent_context(self, chat_id: int, limit: int = 10) -> list[str]:
         if self.client is None:
@@ -597,8 +606,18 @@ class AutoReplyDaemon:
                     if not txt:
                         continue
                     if bool(getattr(m, "out", False)):
+                        raw_date = getattr(m, "date", None)
+                        if raw_date is not None and hasattr(raw_date, "timestamp"):
+                            msg_ts = float(raw_date.timestamp())
+                        else:
+                            try:
+                                msg_ts = float(raw_date) if raw_date is not None else time.time()
+                            except (TypeError, ValueError):
+                                msg_ts = time.time()
+                        if self.store.is_auto_reply(cid, int(getattr(m, "id", 0) or 0), txt, msg_ts):
+                            continue
                         if pending:
-                            if self.store.add_reseller_example(cid, "\n".join(pending), txt):
+                            if self.store.add_reseller_example(cid, "\n".join(pending), txt, msg_ts):
                                 added += 1
                             pending = []
                     else:

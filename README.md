@@ -25,6 +25,7 @@ Bot auto-reply Telegram untuk **JeStore**. Jalan pakai sesi userbot Telegram (Te
   - Pembayaran/transfer → customer menunggu owner mengirim QRIS.
 - Bahasa: Indonesia (default), English, Chinese (Mandarin).
 - Belajar tiap jam: export chat yang diizinkan + rebuild memori gaya (`memory/telegram-reply-style.md`, gitignored) dan `profile.json` di data dir.
+- Koreksi owner (Edit Balasan/Edit Alasan) selalu menang atas contoh lama; contoh candaan/singkatan tidak jelas dan balasan otomatis bot tidak dipelajari ulang sebagai balasan manual owner.
 - AI memakai server OpenCode terisolasi milik bot sendiri (port `28995`, config minimal, XDG dir terpisah) supaya tidak bergantung server Rune dan cepat (~6 detik).
 - Autostart setelah reboot Windows: Scheduled Task `JeStoreAutoReplyBot` (at logon) + fallback Startup folder + watchdog single-instance yang restart daemon kalau mati.
 
