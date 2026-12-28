@@ -15,7 +15,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # Hanya dua grup ini + semua private chat yang boleh dibalas otomatis.
 ALLOWED_GROUP_IDS: frozenset[int] = frozenset({-1003876421426, -1001971615721})
-APPROVAL_GROUP_ID = -5049065862
+APPROVAL_GROUP_ID = -1005964588506
 OWNER_USER_ID = 7861744132
 
 # Reseller JeStore: ngurus pembeli sendiri lalu setoran/transfer ke owner.
@@ -29,7 +29,7 @@ OWNER_COOLDOWN_SEC = float(os.getenv("JESTORE_OWNER_COOLDOWN_SEC", "600"))
 DEBOUNCE_SEC = 2.0
 LEARN_INTERVAL_SEC = 3600.0
 APPROVAL_POLL_TIMEOUT = 10
-# Semua approval wajib mendarat di grup -5049065862; kalau Telegram putus
+# Semua approval wajib mendarat di supergroup Reply Bot -1005964588506; kalau Telegram putus
 # sesaat, sendMessage diulang dengan jeda ini sebelum dicoba lagi di poll/resend.
 APPROVAL_SEND_RETRY_DELAYS = (0.5, 1.5, 3.0)
 CONFIDENCE_THRESHOLD = 0.72

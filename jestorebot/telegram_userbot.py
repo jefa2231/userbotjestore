@@ -38,10 +38,10 @@ _PROFILE_NAME = "profile.json"
 _DEFAULT_WINDOW_HOURS = 24.0
 _MEMORY_MAX_CHARS = 4800
 
-# Grup "Reply Bot" (-5049065862) berisi owner (7861744132) dan
+# Supergroup "Reply Bot" (-1005964588506) berisi owner (7861744132) dan
 # @jestorereply_bot (8781662438). Draft yang meragukan ditanyakan di sini
 # lewat Bot API sebelum dikirim ke pelanggan.
-APPROVAL_CHAT_ID = -5049065862
+APPROVAL_CHAT_ID = -1005964588506
 APPROVAL_BOT_ID = 8781662438
 _APPROVAL_TIMEOUT_SEC = 300.0
 _APPROVAL_POLL_SEC = 2.0
@@ -1611,7 +1611,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_stats.set_defaults(func=_cmd_stats)
 
     p_ask = sub.add_parser(
-        "ask", help="Tanya persetujuan draft balasan di grup Reply Bot (-5049065862)"
+        "ask", help="Tanya persetujuan draft balasan di supergroup Reply Bot (-1005964588506)"
     )
     add_data_dir(p_ask)
     p_ask.add_argument("--question", required=True, help="Pertanyaan pelanggan/konteks")

@@ -345,11 +345,11 @@ class TelegramUserbotCoreTests(unittest.TestCase):
             return {"message_id": 77}
 
         with patch.object(ub, "bot_api_call", side_effect=fake):
-            sent = ub.send_approval_request("tok", "Q", "A", chat_id=-5049065862)
+            sent = ub.send_approval_request("tok", "Q", "A", chat_id=ub.APPROVAL_CHAT_ID)
         self.assertEqual(sent["message_id"], 77)
         self.assertEqual(calls["token"], "tok")
         self.assertEqual(calls["method"], "sendMessage")
-        self.assertEqual(calls["payload"]["chat_id"], -5049065862)
+        self.assertEqual(calls["payload"]["chat_id"], ub.APPROVAL_CHAT_ID)
         self.assertIn("Q", calls["payload"]["text"])
         self.assertIn("A", calls["payload"]["text"])
         with patch.object(ub, "bot_api_call", side_effect=RuntimeError("api error")):
@@ -366,7 +366,7 @@ class TelegramUserbotCoreTests(unittest.TestCase):
 
         res = asyncio.run(
             ub.wait_for_owner_reply(
-                _FakeMessagesClient(), -5049065862, 1, timeout=1, poll_interval=0.01
+                _FakeMessagesClient(), ub.APPROVAL_CHAT_ID, 1, timeout=1, poll_interval=0.01
             )
         )
         self.assertEqual(res, {"message_id": 3, "text": "ok"})
@@ -378,7 +378,7 @@ class TelegramUserbotCoreTests(unittest.TestCase):
         self.assertIsNone(
             asyncio.run(
                 ub.wait_for_owner_reply(
-                    _EmptyClient(), -5049065862, 1, timeout=0.1, poll_interval=0.02
+                    _EmptyClient(), ub.APPROVAL_CHAT_ID, 1, timeout=0.1, poll_interval=0.02
                 )
             )
         )

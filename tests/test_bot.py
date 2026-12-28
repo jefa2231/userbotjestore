@@ -755,6 +755,16 @@ class DaemonTests(unittest.TestCase):
             self.assertEqual(len(self.client.sent), before)
         asyncio.run(scenario())
 
+    def test_owner_manual_reply_cancels_pending_debounce(self):
+        async def scenario():
+            await self._send(FakeEvent(556, "kak web phishing 1 minggu berapa?", msg_id=10))
+            # Owner menjawab manual sebelum debounce selesai: draft bot dibatalkan.
+            await self._send(FakeEvent(556, "40rb aja kak, mau langsung order?", out=True, msg_id=11))
+            await asyncio.sleep(0.08)
+            self.assertEqual(self.client.sent, [])
+            self.assertEqual(len(self.approval.requests), 0)
+        asyncio.run(scenario())
+
     def test_catalog_can_be_edited_via_products_json(self):
         from jestorebot import catalog as cat
         cat.ensure_catalog(self.dir)

@@ -365,6 +365,13 @@ class AutoReplyDaemon:
             return
         # Balasan manual owner: kasih cooldown biar bot nggak langsung nimbrung.
         self.store.mark_owner_reply(chat_id, now)
+        # Batalkan draft yang masih menunggu debounce; kalau tidak, bot tetap
+        # mengirim auto-reply sesudah owner menjawab manual.
+        buf = self._buffers.pop(chat_id, None)
+        if buf:
+            task = buf.get("task")
+            if task and not task.done():
+                task.cancel()
         pending = self._last_incoming.pop(chat_id, [])
         question = "\n".join(pending).strip()
         if not question:
