@@ -38,6 +38,23 @@ def detect_language(text: str) -> str:
     return "id"
 
 
+RESELLER_CHAT_IDS = frozenset({8036128342})
+RESELLER_USERNAMES = frozenset({"mrfatulalit"})
+
+
+def is_reseller(chat_id: int, username: str = "", title: str = "") -> bool:
+    try:
+        if int(chat_id) in RESELLER_CHAT_IDS:
+            return True
+    except (TypeError, ValueError):
+        pass
+    uname = str(username or "").strip().lstrip("@").lower()
+    if uname and uname in RESELLER_USERNAMES:
+        return True
+    title_l = str(title or "").strip().lower()
+    return any(name in title_l for name in RESELLER_USERNAMES)
+
+
 def is_allowed_chat(chat_id: int, is_private: bool, allowed_groups: frozenset[int] | set[int] | None = None) -> bool:
     groups = allowed_groups if allowed_groups is not None else ALLOWED_GROUP_IDS
     if int(chat_id) in {int(g) for g in groups}:
@@ -90,6 +107,8 @@ def build_system_prompt(lang: str = "id", memory_text: str = "") -> str:
         "Baca riwayat terbaru dulu. Set should_reply=true HANYA kalau pesan terakhir benar-benar butuh balasan seputar JeStore: "
         "tanya harga/paket/produk (proxy atau website phishing), mau beli/order, tanya demo/script/template, garansi, "
         "bawa script sendiri, pembayaran/QRIS, website error/komplain, atau pertanyaan lanjutan yang jelas belum dijawab.\n"
+        "KHUSUS chat reseller (contoh: mrfatulalit): dia reseller JeStore yang jual ke pembeli sendiri lalu setor/transfer ke owner. "
+        "Jangan pernah kasih harga retail atau QRIS ke reseller; jangan balas otomatis — set should_reply=false, owner yang urus setoran.\n"
         "Set should_reply=false (JANGAN balas, jangan bikin draft) untuk: sapaan/terima kasih/acknowledgment singkat "
         "('ok', 'sip', 'wok', 'gmn wok', 'makasih', 'oke deh'), candaan/banter/teasing ('wkwk', 'ini AI ya', 'bot', 'njir'), "
         "emoji/reaction doang, obrolan grup yang tidak berhubungan dengan JeStore, atau kalau owner sudah menangani manual "
@@ -189,6 +208,7 @@ def route_draft(
     threshold: float = 0.72,
     max_chars: int = 900,
     ai_error: bool = False,
+    force_approval: bool = False,
 ) -> dict:
     """Tentukan kirim langsung atau minta approval owner."""
     reply = str(draft.get("reply") or "").strip()
@@ -199,6 +219,8 @@ def route_draft(
     reason = str(draft.get("reason") or "").strip()
 
     if draft.get("should_reply") is False:
+        if force_approval:
+            return {"route": "approval", "text": reply or "", "reason": reason or "reseller_owner_handles", "confidence": 0.0}
         return {"route": "ignore", "text": "", "reason": reason or "not_relevant", "confidence": 0.0}
     if ai_error:
         if faq_key:
@@ -213,6 +235,8 @@ def route_draft(
             "confidence": 0.0,
             "ai_error": True,
         }
+    if force_approval:
+        return {"route": "approval", "text": reply, "reason": reason or "reseller_owner_handles", "confidence": confidence}
     if not reply:
         return {"route": "approval", "text": "", "reason": reason or "empty_reply", "confidence": confidence}
     if confidence < float(threshold):

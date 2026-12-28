@@ -322,8 +322,10 @@ class AutoReplyDaemon:
             return
         question = "\n".join(texts).strip()
         title = str(buf.get("title") or chat_id)
+        username = str(buf.get("username") or "")
+        reseller_chat = engine.is_reseller(chat_id, username=username, title=title)
         lang = engine.detect_language(question)
-        faq_key = faq.match_faq(question)
+        faq_key = None if reseller_chat else faq.match_faq(question)
         context = await self._recent_context(chat_id)
         memory = self._read_memory()
         corrections = self.store.recent_corrections(20)
@@ -331,6 +333,11 @@ class AutoReplyDaemon:
         user = engine.build_user_prompt(
             question, lang=lang, context_lines=context, chat_title=title, corrections=corrections
         )
+        if reseller_chat:
+            user = (
+                "CATATAN: Chat ini RESELLER JeStore (bukan customer retail). Dia biasa lapor ada pembeli lewat dia "
+                "atau mau setoran/transfer ke owner. Jangan kasih harga retail/QRIS; set should_reply=false.\n\n" + user
+            )
         prompt = system + "\n\n" + user
 
         ai_error = False
@@ -352,6 +359,7 @@ class AutoReplyDaemon:
             threshold=self.confidence_threshold,
             max_chars=cfgmod.MAX_REPLY_CHARS,
             ai_error=ai_error,
+            force_approval=reseller_chat,
         )
         if decision["route"] == "ignore":
             self.log(f"diabaikan (tidak relevan) chat={chat_id} reason={decision.get('reason', '')[:80]}")

@@ -18,6 +18,12 @@ ALLOWED_GROUP_IDS: frozenset[int] = frozenset({-1003876421426, -1001971615721})
 APPROVAL_GROUP_ID = -5049065862
 OWNER_USER_ID = 7861744132
 
+# Reseller JeStore: ngurus pembeli sendiri lalu setoran/transfer ke owner.
+# Chat reseller JANGAN pernah dibalas otomatis dengan harga retail/QRIS;
+# selalu diteruskan ke owner lewat approval.
+RESELLER_CHAT_IDS: frozenset[int] = frozenset({8036128342})
+RESELLER_USERNAMES: frozenset[str] = frozenset({"mrfatulalit"})
+
 DISAPPROVE_TIMEOUT_SEC = 1800.0
 DEBOUNCE_SEC = 2.0
 LEARN_INTERVAL_SEC = 3600.0

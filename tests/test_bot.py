@@ -453,6 +453,31 @@ class DaemonTests(unittest.TestCase):
         self.assertEqual(self.client.sent, [])
         self.assertEqual(len(self.approval.requests), 1)
 
+    def test_reseller_chat_never_auto_replies_and_goes_to_owner_approval(self):
+        self.assertEqual(engine.is_reseller(8036128342), True)
+        self.assertEqual(engine.is_reseller(999, username="@mrfatulalit"), True)
+        self.assertFalse(engine.is_reseller(555, username="budi"))
+        async def scenario():
+            await self._send(FakeEvent(8036128342, "hari ini ada 2 yang beli lewat aku, mau setor", msg_id=1))
+            await asyncio.sleep(0.08)
+        asyncio.run(scenario())
+        self.assertEqual(self.client.sent, [])
+        self.assertEqual(len(self.approval.requests), 1)
+        rec = self.store.list_approvals()[0]
+        self.assertEqual(rec["chat_id"], 8036128342)
+        self.assertEqual(rec["status"], "pending")
+        self.assertIn("RESELLER", self.ai.prompts[0])
+        self.assertIn("Jangan kasih harga retail", self.ai.prompts[0])
+
+    def test_reseller_ignored_output_still_creates_approval_not_ignore(self):
+        self.ai.raw = '{"should_reply": false, "confidence": 0.0, "reply": "", "reason": "reseller lapor setoran"}'
+        async def scenario():
+            await self._send(FakeEvent(8036128342, "wkwk ini AI njir", msg_id=1))
+            await asyncio.sleep(0.08)
+        asyncio.run(scenario())
+        self.assertEqual(self.client.sent, [])
+        self.assertEqual(len(self.approval.requests), 1)
+
     def test_approval_send_callback_sends_as_userbot(self):
         async def scenario():
             await self.daemon._send_to_chat(555, "halo kak")
