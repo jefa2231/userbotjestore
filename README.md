@@ -10,7 +10,7 @@ Bot auto-reply Telegram untuk **JeStore**. Jalan pakai sesi userbot Telegram (Te
 - Grup lain, channel, dan chat dengan bot diabaikan.
 - Debounce 2 detik: beberapa pesan beruntun dijawab sekali.
 - `/disapprove` (dikirim akun owner di private chat) menjeda auto-reply di chat itu sampai **30 menit tanpa aktivitas keluar/masuk**. Aktivitas apa pun memperpanjang timer; setelah 30 menit kosong, auto-reply aktif lagi di aktivitas berikutnya. Pesan perintah `/disapprove` dihapus dari chat customer.
-- Draft yang ragu (confidence < 0.72, error AI tanpa FAQ, atau balasan terlalu panjang) dikirim ke grup **Reply Bot** (`-5049065862`) dengan tombol inline **Approve / Reject / Edit Balasan / Edit Alasan** lewat bot `@jestore_approvals_bot` (bot terpisah; tidak bentrok dengan bridge `@jestorereply_bot`).
+- Draft yang ragu (confidence < 0.72, error AI tanpa FAQ, atau balasan terlalu panjang) dikirim ke grup **Reply Bot** (`-5049065862`) dengan tombol inline **Approve / Reject / Edit Balasan / Edit Alasan** lewat bot `@jestore_approvals_bot` (call Bot API langsung tanpa proxy environment, retry otomatis kalau gagal, dan kartu pending dikirim ulang ke grup ini) (bot terpisah; tidak bentrok dengan bridge `@jestorereply_bot`).
   - **Approve** → draft dikirim ke customer.
   - **Reject** → diabaikan.
   - **Edit Balasan** → reply pesan approval dengan teks balasan yang benar → teks itu dikirim ke customer dan disimpan sebagai koreksi untuk pembelajaran AI.

@@ -26,6 +26,10 @@ class BotAPI:
         self.base_url = base_url.rstrip("/")
         if not self._token:
             raise BotAPIError("Token bot approval kosong")
+        # Panggilan Bot API harus langsung ke Telegram. Proxy environment
+        # (mis. proxy lokal OpenCode Infinite) bikin getUpdates/sendMessage
+        # putus-putus dengan URLError/RemoteDisconnected.
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def call(self, method: str, payload: dict | None = None, timeout: float = 20.0):
         """Panggil Bot API; pesan error tidak pernah memuat URL/token."""
@@ -33,7 +37,7 @@ class BotAPI:
         data = None if payload is None else __import__("json").dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with self._opener.open(req, timeout=timeout) as resp:
                 body = __import__("json").loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             detail = ""
@@ -166,12 +170,15 @@ class ApprovalService:
         poll_timeout: int = cfgmod.APPROVAL_POLL_TIMEOUT,
         logger=None,
         rewrite_reply=None,
+        send_retry_delays: tuple[float, ...] | list[float] | None = None,
     ):
         self.api = api
         self.store = store
         self.send_to_customer = send_to_customer
         self.chat_id = int(chat_id)
         self.poll_timeout = int(poll_timeout)
+        raw_delays = cfgmod.APPROVAL_SEND_RETRY_DELAYS if send_retry_delays is None else send_retry_delays
+        self.send_retry_delays = [max(0.0, float(x)) for x in (raw_delays or [])]
         self.log = logger or (lambda *a, **k: None)
         # rewrite_reply(approval, owner_correction) -> teks final yang dirapikan AI.
         self.rewrite_reply = rewrite_reply
@@ -187,24 +194,40 @@ class ApprovalService:
             "disable_web_page_preview": True,
             "reply_markup": _keyboard(str(approval["id"])),
         }
-        try:
-            result = await asyncio.to_thread(self.api.call, "sendMessage", payload, 20.0)
-            msg_id = int((result or {}).get("message_id") or 0)
-            if msg_id <= 0:
-                raise BotAPIError("Telegram tidak mengembalikan message_id")
-            self.store.update_approval(str(approval["id"]), tg_message_id=msg_id, tg_chat_id=self.chat_id, error="")
-            return msg_id
-        except Exception as exc:
+        last_exc: Exception | None = None
+        attempts = len(self.send_retry_delays) + 1
+        for attempt in range(1, attempts + 1):
             try:
-                self.store.update_approval(str(approval["id"]), error=_shorten(str(exc), 200))
-            except Exception:
-                pass
-            raise
+                result = await asyncio.to_thread(self.api.call, "sendMessage", payload, 20.0)
+                msg_id = int((result or {}).get("message_id") or 0)
+                if msg_id <= 0:
+                    raise BotAPIError("Telegram tidak mengembalikan message_id")
+                self.store.update_approval(
+                    str(approval["id"]), tg_message_id=msg_id,
+                    tg_chat_id=self.chat_id, error="",
+                )
+                return msg_id
+            except Exception as exc:
+                last_exc = exc
+                if attempt < attempts:
+                    delay = self.send_retry_delays[attempt - 1]
+                    self.log(
+                        f"approval kirim {approval['id']} gagal ({type(exc).__name__}), "
+                        f"ulang {attempt}/{attempts - 1} dalam {delay:.1f}s"
+                    )
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+        try:
+            self.store.update_approval(str(approval["id"]), error=_shorten(str(last_exc), 200))
+        except Exception:
+            pass
+        raise last_exc if last_exc is not None else BotAPIError("approval gagal dikirim")
 
     async def resend_unsent(self) -> int:
+        """Pastikan semua approval pending punya kartu di grup target saat ini."""
         sent = 0
         for row in self.store.list_approvals(status="pending"):
-            if row.get("tg_message_id"):
+            if row.get("tg_message_id") and int(row.get("tg_chat_id") or 0) == self.chat_id:
                 continue
             try:
                 await self.send_request(row["id"])
@@ -218,10 +241,10 @@ class ApprovalService:
         refreshed = 0
         for approval in self.store.list_approvals(status="pending"):
             msg_id = approval.get("tg_message_id")
-            if not msg_id:
+            if not msg_id or int(approval.get("tg_chat_id") or 0) != self.chat_id:
                 continue
             payload = {
-                "chat_id": int(approval.get("tg_chat_id") or self.chat_id),
+                "chat_id": self.chat_id,
                 "message_id": int(msg_id),
                 "text": _shorten(format_approval_text(approval), 3900),
                 "reply_markup": _keyboard(str(approval["id"])),
@@ -423,6 +446,7 @@ class ApprovalService:
     async def poll_forever(self, stop_event: asyncio.Event, offset: int | None = None) -> None:
         try:
             await self.refresh_pending_keyboards()
+            await self.resend_unsent()
         except Exception as exc:
             self.log(f"refresh pending keyboards error: {type(exc).__name__}")
         while not stop_event.is_set():

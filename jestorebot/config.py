@@ -29,6 +29,9 @@ OWNER_COOLDOWN_SEC = float(os.getenv("JESTORE_OWNER_COOLDOWN_SEC", "600"))
 DEBOUNCE_SEC = 2.0
 LEARN_INTERVAL_SEC = 3600.0
 APPROVAL_POLL_TIMEOUT = 10
+# Semua approval wajib mendarat di grup -5049065862; kalau Telegram putus
+# sesaat, sendMessage diulang dengan jeda ini sebelum dicoba lagi di poll/resend.
+APPROVAL_SEND_RETRY_DELAYS = (0.5, 1.5, 3.0)
 CONFIDENCE_THRESHOLD = 0.72
 MAX_REPLY_CHARS = 900
 MAX_APPROVAL_DRAFT_CHARS = 2500

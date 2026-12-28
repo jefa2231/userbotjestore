@@ -241,7 +241,7 @@ class ApprovalServiceTests(unittest.TestCase):
 
     def test_refresh_pending_keyboards_adds_edit_reason_button_to_old_card(self):
         rec = self.store.create_approval(10, "Budi", "q", "d", "id", 0.4, "low")
-        self.store.update_approval(rec["id"], tg_message_id=321, tg_chat_id=-1)
+        self.store.update_approval(rec["id"], tg_message_id=321, tg_chat_id=cfg.APPROVAL_GROUP_ID)
         n = asyncio.run(self.service.refresh_pending_keyboards())
         self.assertEqual(n, 1)
         method, payload = self.api.calls[-1]
@@ -340,6 +340,48 @@ class ApprovalServiceTests(unittest.TestCase):
             "from": {"id": cfg.OWNER_USER_ID}, "text": "jawaban revisi owner", "reply_to_message": {"message_id": 321}}}))
         self.assertEqual(self.sent[-1], (10, "jawaban revisi owner"))
         self.assertEqual(self.store.get_approval(rec["id"])["status"], "sent")
+
+    def test_send_request_retries_transient_failure_to_approval_group(self):
+        class FlakyAPI:
+            def __init__(self):
+                self.calls = []
+            def call(self, method, payload=None, timeout=20.0):
+                self.calls.append((method, payload or {}))
+                if method == "sendMessage" and len(self.calls) < 3:
+                    raise ap.BotAPIError("Bot API sendMessage gagal: URLError")
+                if method == "sendMessage":
+                    return {"message_id": 777}
+                return True
+
+        flaky = FlakyAPI()
+        service = ap.ApprovalService(
+            flaky, self.store, self.service.send_to_customer,
+            send_retry_delays=(0.0, 0.0),
+        )
+        rec = self.store.create_approval(10, "Budi", "q", "d", "id", 0.4, "low")
+        self.assertEqual(asyncio.run(service.send_request(rec["id"])), 777)
+        self.assertEqual(len(flaky.calls), 3)
+        self.assertTrue(all(payload["chat_id"] == cfg.APPROVAL_GROUP_ID for _, payload in flaky.calls))
+        got = self.store.get_approval(rec["id"])
+        self.assertEqual(got["tg_message_id"], 777)
+        self.assertEqual(got["tg_chat_id"], cfg.APPROVAL_GROUP_ID)
+        self.assertEqual(got["error"], "")
+
+    def test_resend_unsent_sends_missing_and_wrong_group_to_canonical_group(self):
+        missing = self.store.create_approval(10, "A", "q1", "d1", "id", 0.4, "low")
+        wrong = self.store.create_approval(11, "B", "q2", "d2", "id", 0.4, "low")
+        self.store.update_approval(wrong["id"], tg_message_id=999, tg_chat_id=-1)
+        ok = self.store.create_approval(12, "C", "q3", "d3", "id", 0.4, "low")
+        self.store.update_approval(ok["id"], tg_message_id=321, tg_chat_id=cfg.APPROVAL_GROUP_ID)
+
+        n = asyncio.run(self.service.resend_unsent())
+        self.assertEqual(n, 2)
+        sent_chats = [p["chat_id"] for m, p in self.api.calls if m == "sendMessage"]
+        self.assertEqual(sent_chats, [cfg.APPROVAL_GROUP_ID, cfg.APPROVAL_GROUP_ID])
+        for rec in (missing, wrong, ok):
+            got = self.store.get_approval(rec["id"])
+            self.assertEqual(got["tg_chat_id"], cfg.APPROVAL_GROUP_ID)
+            self.assertTrue(got["tg_message_id"])
 
     def test_non_owner_callback_rejected(self):
         rec = self.store.create_approval(10, "q", "d", "id", "id", 0.4, "low")
