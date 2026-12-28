@@ -162,6 +162,7 @@ class AutoReplyDaemon:
             chat_id=cfgmod.APPROVAL_GROUP_ID,
             logger=lambda msg: self.log(str(msg)),
             rewrite_reply=self._rewrite_owner_correction,
+            suggest_reply=self._suggest_reply_for_approval,
         )
 
     async def _rewrite_owner_correction(self, approval: dict, owner_text: str) -> str:
@@ -192,6 +193,41 @@ class AutoReplyDaemon:
         reply = engine.clean_reply(str(parsed.get("reply") or ""))
         if not reply:
             raise RuntimeError("AI mengembalikan balasan kosong")
+        return reply
+
+    async def _suggest_reply_for_approval(self, approval: dict) -> str:
+        """Buat alternatif balasan yang lebih baik untuk kartu approval.
+
+        Saran hanya ditampilkan di kartu dan tidak dikirim ke customer sampai
+        owner menekan tombol Pakai Saran.
+        """
+        question = str(approval.get("question") or "").strip()
+        original = str(approval.get("original_text") or "").strip()
+        draft = str(approval.get("draft") or "").strip()
+        reason = str(approval.get("reason") or "").strip()
+        lang = str(approval.get("language") or "id")
+        memory = self._read_memory()
+        base = engine.build_system_prompt(lang, memory)
+        user = (
+            f"Chat: {approval.get('chat_title') or approval.get('chat_id')}\n"
+            f"Pesan customer:\n{question}\n"
+            + (f"\nTeks asli:\n{original}\n" if original and original != question else "")
+            + f"\nDraft sekarang (mungkin kurang tepat):\n{draft}\n"
+            f"\nAlasan ragu: {reason or '-'}\n\n"
+            "Buat 1 saran balasan customer yang lebih baik dan siap kirim. "
+            "Ikuti fakta bisnis terbaru di system prompt; jangan mengarang harga, "
+            "fitur, garansi, atau promo di luar fakta itu. Singkat, natural, "
+            "gaya owner (huruf kecil, santai, campur istilah secukupnya), "
+            "jangan menyebut 'owner', 'draft', atau 'saran'. "
+            "Jawab HANYA JSON {\"confidence\": 1.0, \"reply\": \"...\", \"reason\": \"saran\"}."
+        )
+        raw = self.ai.generate(base + "\n\n" + user)
+        if inspect.isawaitable(raw):
+            raw = await raw
+        parsed = engine.parse_ai_output(str(raw))
+        reply = engine.clean_reply(str(parsed.get("reply") or ""))
+        if not reply:
+            raise RuntimeError("AI mengembalikan saran kosong")
         return reply
 
     async def shutdown(self) -> None:

@@ -236,7 +236,9 @@ class ApprovalServiceTests(unittest.TestCase):
         self.assertIn("rj:" + rec["id"], datas)
         self.assertIn("ed:" + rec["id"], datas)
         self.assertIn("er:" + rec["id"], datas)
+        self.assertIn("sg:" + rec["id"], datas)
         self.assertTrue(any("Edit Alasan" in b["text"] for row in kb for b in row))
+        self.assertTrue(any("Saran" in b["text"] for row in kb for b in row))
         self.assertEqual(self.store.get_approval(rec["id"])["tg_message_id"], 321)
 
     def test_refresh_pending_keyboards_adds_edit_reason_button_to_old_card(self):
@@ -275,10 +277,16 @@ class ApprovalServiceTests(unittest.TestCase):
         edit_msg = {"update_id": 2, "message": {"from": {"id": cfg.OWNER_USER_ID}, "text": "tunggu owner cek dulu ya kak",
                                                "reply_to_message": {"message_id": 321}}}
         asyncio.run(self.service.handle_update(edit_msg))
-        self.assertEqual(self.sent, [(10, "tunggu owner cek dulu ya kak")])
-        self.assertEqual(self.store.get_approval(rec["id"])["status"], "sent")
+        self.assertEqual(self.sent, [])
+        pending = self.store.get_approval(rec["id"])
+        self.assertEqual(pending["status"], "pending")
+        self.assertEqual(pending["draft"], "tunggu owner cek dulu ya kak")
         rows = self.store.recent_corrections(5)
         self.assertEqual(rows[-1]["corrected_text"], "tunggu owner cek dulu ya kak")
+        # Revisi tidak boleh terkirim sebelum owner menekan Approve.
+        asyncio.run(self.service.handle_update(self._callback("ap:" + rec["id"])))
+        self.assertEqual(self.sent, [(10, "tunggu owner cek dulu ya kak")])
+        self.assertEqual(self.store.get_approval(rec["id"])["status"], "sent")
 
     def test_edit_reason_button_reply_updates_reason_and_learns_without_sending(self):
         rec = self.store.create_approval(10, "Budi", "web error", "coba restart", "id", 0.4, "low")
@@ -321,14 +329,19 @@ class ApprovalServiceTests(unittest.TestCase):
             "from": {"id": cfg.OWNER_USER_ID}, "text": raw, "reply_to_message": {"message_id": 321}}}))
         self.assertEqual(len(seen), 1)
         self.assertEqual(seen[0][0], "1d 1user")
+        self.assertEqual(self.sent, [])
+        got = self.store.get_approval(rec["id"])
+        self.assertEqual(got["status"], "pending")
+        self.assertNotEqual(got["draft"], raw)
+        self.assertIn("350k", got["draft"])
+        self.assertIn("300k", got["draft"])
+        self.assertEqual(self.store.recent_corrections(5)[-1]["corrected_text"], raw)
+        asyncio.run(self.service.handle_update(self._callback("ap:" + rec["id"])))
         self.assertEqual(self.sent[-1][0], 10)
-        self.assertNotEqual(self.sent[-1][1], raw)
-        self.assertIn("350k", self.sent[-1][1])
-        self.assertIn("300k", self.sent[-1][1])
+        self.assertEqual(self.sent[-1][1], got["draft"])
         got = self.store.get_approval(rec["id"])
         self.assertEqual(got["status"], "sent")
         self.assertEqual(got["final_text"], self.sent[-1][1])
-        self.assertEqual(self.store.recent_corrections(5)[-1]["corrected_text"], raw)
 
     def test_edit_reply_rewriter_failure_falls_back_to_owner_text(self):
         async def broken(approval, owner_text):
@@ -338,8 +351,47 @@ class ApprovalServiceTests(unittest.TestCase):
         asyncio.run(self.service.send_request(rec["id"]))
         asyncio.run(self.service.handle_update({"update_id": 3, "message": {
             "from": {"id": cfg.OWNER_USER_ID}, "text": "jawaban revisi owner", "reply_to_message": {"message_id": 321}}}))
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.store.get_approval(rec["id"])["status"], "pending")
+        self.assertEqual(self.store.get_approval(rec["id"])["draft"], "jawaban revisi owner")
+        asyncio.run(self.service.handle_update(self._callback("ap:" + rec["id"])))
         self.assertEqual(self.sent[-1], (10, "jawaban revisi owner"))
         self.assertEqual(self.store.get_approval(rec["id"])["status"], "sent")
+
+    def test_saran_button_generates_alternative_and_pakai_saran_sends(self):
+        async def suggester(approval):
+            self.assertEqual(approval["question"], "web error")
+            return "coba cek koneksi dulu ya kak, nanti admin bantu"
+        self.service.suggest_reply = suggester
+        rec = self.store.create_approval(10, "Budi", "web error", "coba restart", "id", 0.4, "low")
+        asyncio.run(self.service.send_request(rec["id"]))
+        asyncio.run(self.service.handle_update(self._callback("sg:" + rec["id"])))
+        self.assertEqual(self.sent, [])
+        got = self.store.get_approval(rec["id"])
+        self.assertEqual(got["status"], "pending")
+        self.assertEqual(got["suggested_text"], "coba cek koneksi dulu ya kak, nanti admin bantu")
+        edit_method, edit_payload = self.api.calls[-1]
+        self.assertEqual(edit_method, "editMessageText")
+        self.assertIn("Saran AI", edit_payload["text"])
+        kb = edit_payload["reply_markup"]["inline_keyboard"]
+        datas = [b["callback_data"] for row in kb for b in row]
+        self.assertIn("sa:" + rec["id"], datas)
+        self.assertIn("sg:" + rec["id"], datas)
+        asyncio.run(self.service.handle_update(self._callback("sa:" + rec["id"])))
+        self.assertEqual(self.sent, [(10, "coba cek koneksi dulu ya kak, nanti admin bantu")])
+        self.assertEqual(self.store.get_approval(rec["id"])["status"], "sent")
+
+    def test_plain_owner_message_in_approval_group_gets_button_guide(self):
+        msg = {"update_id": 4, "message": {
+            "from": {"id": cfg.OWNER_USER_ID}, "text": "a",
+            "chat": {"id": cfg.APPROVAL_GROUP_ID},
+        }}
+        self.assertTrue(asyncio.run(self.service.handle_update(msg)))
+        method, payload = self.api.calls[-1]
+        self.assertEqual(method, "sendMessage")
+        self.assertIn("Approve", payload["text"])
+        self.assertIn("Minta Saran", payload["text"])
+        self.assertEqual(self.sent, [])
 
     def test_send_request_retries_transient_failure_to_approval_group(self):
         class FlakyAPI:
@@ -740,6 +792,17 @@ class DaemonTests(unittest.TestCase):
         got = self.store.similar_owner_examples("retail", "harga proxy 1 bulan berapa", limit=1, chat_id=111)
         self.assertEqual(len(got), 1)
         self.assertEqual(int(got[0]["chat_id"]), 111)
+
+    def test_daemon_suggest_reply_returns_ai_alternative(self):
+        self.ai.raw = '{"confidence": 1.0, "reply": "saran balasan ai", "reason": "saran"}'
+        got = asyncio.run(self.daemon._suggest_reply_for_approval({
+            "chat_title": "Budi", "chat_id": 555, "question": "harga proxy?",
+            "original_text": "harga proxy?", "draft": "30k", "reason": "ragu",
+            "language": "id",
+        }))
+        self.assertEqual(got, "saran balasan ai")
+        self.assertIn("Pesan customer:", self.ai.prompts[-1])
+        self.assertIn("Draft sekarang", self.ai.prompts[-1])
 
     def test_approval_send_callback_sends_as_userbot(self):
         async def scenario():

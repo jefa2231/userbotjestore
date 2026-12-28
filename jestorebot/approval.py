@@ -102,19 +102,24 @@ def build_chat_link(chat_id: int, message_id: int | None = None, username: str =
     return ""
 
 
-def _keyboard(approval_id: str) -> dict:
-    return {
-        "inline_keyboard": [
-            [
-                {"text": "✅ Approve", "callback_data": f"ap:{approval_id}"},
-                {"text": "❌ Reject", "callback_data": f"rj:{approval_id}"},
-            ],
-            [
-                {"text": "✏️ Edit Balasan", "callback_data": f"ed:{approval_id}"},
-                {"text": "📝 Edit Alasan", "callback_data": f"er:{approval_id}"},
-            ],
-        ]
-    }
+def _keyboard(approval_id: str, *, has_suggestion: bool = False) -> dict:
+    rows = [
+        [
+            {"text": "✅ Approve", "callback_data": f"ap:{approval_id}"},
+            {"text": "❌ Reject", "callback_data": f"rj:{approval_id}"},
+        ],
+        [
+            {"text": "✏️ Edit Balasan", "callback_data": f"ed:{approval_id}"},
+            {"text": "📝 Edit Alasan", "callback_data": f"er:{approval_id}"},
+        ],
+        [
+            {"text": "🔄 Saran Baru" if has_suggestion else "💡 Minta Saran",
+             "callback_data": f"sg:{approval_id}"},
+        ],
+    ]
+    if has_suggestion:
+        rows[-1].append({"text": "✅ Pakai Saran", "callback_data": f"sa:{approval_id}"})
+    return {"inline_keyboard": rows}
 
 
 def format_approval_text(approval: dict) -> str:
@@ -136,6 +141,8 @@ def format_approval_text(approval: dict) -> str:
     except (TypeError, ValueError):
         conf = 0.0
     reason = _shorten(approval.get("reason") or "-", 160)
+    suggested = str(approval.get("suggested_text") or "").strip()
+    suggestion_block = f"\n\n💡 Saran AI:\n{_shorten(suggested, 1400)}" if suggested else ""
     return (
         "🔔 KONFIRMASI BALASAN\n\n"
         f"Chat: {title} ({chat_id})\n"
@@ -143,10 +150,12 @@ def format_approval_text(approval: dict) -> str:
         f"Bahasa: {approval.get('language', 'id')} | confidence: {conf:.2f}\n"
         f"Alasan: {reason}\n\n"
         f"Teks asli pesan:\n{question}\n\n"
-        f"Draft balasan:\n{draft}\n\n"
+        f"Draft balasan:\n{draft}{suggestion_block}\n\n"
         "✅ Approve = kirim draft  |  ❌ Reject = abaikan\n"
         "✏️ Edit Balasan = reply pesan ini dengan balasan yang benar.\n"
-        "📝 Edit Alasan = reply pesan ini dengan alasan yang benar."
+        "📝 Edit Alasan = reply pesan ini dengan alasan yang benar.\n"
+        "💡 Minta Saran = minta alternatif balasan dari AI.\n"
+        "✅ Pakai Saran = kirim saran yang dipilih."
     )
 
 
@@ -170,6 +179,7 @@ class ApprovalService:
         poll_timeout: int = cfgmod.APPROVAL_POLL_TIMEOUT,
         logger=None,
         rewrite_reply=None,
+        suggest_reply=None,
         send_retry_delays: tuple[float, ...] | list[float] | None = None,
     ):
         self.api = api
@@ -182,6 +192,9 @@ class ApprovalService:
         self.log = logger or (lambda *a, **k: None)
         # rewrite_reply(approval, owner_correction) -> teks final yang dirapikan AI.
         self.rewrite_reply = rewrite_reply
+        # suggest_reply(approval) -> alternatif balasan yang diusulkan AI.
+        # Saran tidak pernah dikirim otomatis; owner harus tekan Pakai Saran.
+        self.suggest_reply = suggest_reply
 
     async def send_request(self, approval_id: str) -> int:
         approval = self.store.get_approval(approval_id)
@@ -192,7 +205,10 @@ class ApprovalService:
             "chat_id": self.chat_id,
             "text": text,
             "disable_web_page_preview": True,
-            "reply_markup": _keyboard(str(approval["id"])),
+            "reply_markup": _keyboard(
+                str(approval["id"]),
+                has_suggestion=bool(str(approval.get("suggested_text") or "").strip()),
+            ),
         }
         last_exc: Exception | None = None
         attempts = len(self.send_retry_delays) + 1
@@ -247,7 +263,10 @@ class ApprovalService:
                 "chat_id": self.chat_id,
                 "message_id": int(msg_id),
                 "text": _shorten(format_approval_text(approval), 3900),
-                "reply_markup": _keyboard(str(approval["id"])),
+                "reply_markup": _keyboard(
+                    str(approval["id"]),
+                    has_suggestion=bool(str(approval.get("suggested_text") or "").strip()),
+                ),
             }
             try:
                 await asyncio.to_thread(self.api.call, "editMessageText", payload, 15.0)
@@ -278,6 +297,11 @@ class ApprovalService:
         payload = {"chat_id": int(approval.get("tg_chat_id") or self.chat_id), "message_id": int(msg_id), "text": text}
         if remove_buttons:
             payload["reply_markup"] = {"inline_keyboard": []}
+        elif str(approval.get("status") or "") == "pending":
+            payload["reply_markup"] = _keyboard(
+                str(approval.get("id") or ""),
+                has_suggestion=bool(str(approval.get("suggested_text") or "").strip()),
+            )
         try:
             await asyncio.to_thread(self.api.call, "editMessageText", payload, 15.0)
         except Exception as exc:
@@ -338,6 +362,8 @@ class ApprovalService:
         updated = self.store.get_approval(approval_id)
         if source == "edit":
             footer = f"✏️ Diedit owner — terkirim:\n{_shorten(final_text, 800)}"
+        elif source == "suggestion":
+            footer = "✅ Saran disetujui — terkirim ke customer."
         else:
             footer = "✅ Disetujui — terkirim ke customer."
         await self._edit_approval_message(updated, footer, remove_buttons=True)
@@ -391,6 +417,53 @@ class ApprovalService:
                     remove_buttons=False,
                 )
                 return True
+            if action == "sg":
+                if not callable(self.suggest_reply):
+                    await self._answer_callback(cb_id, "Fitur saran AI belum tersedia.", True)
+                    return True
+                await self._answer_callback(cb_id, "Membuat saran balasan...")
+                current = self.store.update_approval(
+                    approval_id, awaiting_edit=0, awaiting_reason=0
+                ) or approval
+                try:
+                    res = self.suggest_reply(dict(approval))
+                    if inspect.isawaitable(res):
+                        res = await res
+                    suggestion = str(res or "").strip()
+                    if not suggestion:
+                        raise ValueError("saran kosong")
+                except Exception as exc:
+                    self.log(
+                        f"approval {approval_id} saran gagal: "
+                        f"{type(exc).__name__}: {str(exc)[:120]}"
+                    )
+                    await self._edit_approval_message(
+                        current,
+                        "⚠️ Gagal membuat saran. Coba lagi atau pakai Edit Balasan.",
+                        remove_buttons=False,
+                    )
+                    return True
+                updated = self.store.update_approval(
+                    approval_id, suggested_text=suggestion[:3500],
+                    awaiting_edit=0, awaiting_reason=0,
+                )
+                await self._edit_approval_message(
+                    updated,
+                    "💡 Saran siap — tekan Pakai Saran untuk kirim, atau Edit Balasan.",
+                    remove_buttons=False,
+                )
+                self.log(f"approval {approval_id} saran dibuat ({len(suggestion)} chars)")
+                return True
+            if action == "sa":
+                suggestion = str(approval.get("suggested_text") or "").strip()
+                if not suggestion:
+                    await self._answer_callback(
+                        cb_id, "Belum ada saran. Tekan Minta Saran dulu.", True
+                    )
+                    return True
+                await self._answer_callback(cb_id, "Saran disetujui, mengirim...")
+                await self._finalize(approval_id, True, suggestion, "suggestion")
+                return True
             await self._answer_callback(cb_id, "Aksi tidak dikenal.")
             return True
 
@@ -403,6 +476,25 @@ class ApprovalService:
             reply_mid = int(reply.get("message_id") or 0)
             text = str(msg.get("text") or "").strip()
             if not reply_mid or not text:
+                chat_id = int(((msg.get("chat") or {}).get("id")) or 0)
+                if text and chat_id == int(self.chat_id):
+                    try:
+                        await asyncio.to_thread(
+                            self.api.call, "sendMessage",
+                            {
+                                "chat_id": int(self.chat_id),
+                                "text": (
+                                    "Balas (reply) kartu approval untuk revisi, atau pakai tombol: "
+                                    "✅ Approve / ❌ Reject / ✏️ Edit Balasan / "
+                                    "📝 Edit Alasan / 💡 Minta Saran."
+                                ),
+                                "disable_web_page_preview": True,
+                            },
+                            10.0,
+                        )
+                    except Exception as exc:
+                        self.log(f"approval help message gagal: {exc}")
+                    return True
                 return False
             approval = self.store.get_approval_by_message(reply_mid)
             if not approval or approval.get("status") != "pending":
@@ -437,9 +529,37 @@ class ApprovalService:
                 return True
             final_text = decision["final_text"]
             if decision["status"] == "revised":
+                # Revisi dari owner disimpan sebagai draft baru dan harus
+                # dikonfirmasi lewat tombol Approve; jangan pernah kirim
+                # otomatis hanya karena owner reply teks ke kartu.
                 self.store.add_correction(str(approval.get("question") or ""), final_text)
+                outgoing = final_text
+                if callable(self.rewrite_reply):
+                    try:
+                        res = self.rewrite_reply(dict(approval), final_text)
+                        if inspect.isawaitable(res):
+                            res = await res
+                        polished = str(res or "").strip()
+                        if polished:
+                            outgoing = polished
+                    except Exception as exc:
+                        self.log(
+                            f"approval {approval['id']} rewrite gagal, pakai teks owner: "
+                            f"{type(exc).__name__}: {str(exc)[:120]}"
+                        )
+                updated = self.store.update_approval(
+                    approval["id"], draft=outgoing[:3500],
+                    awaiting_edit=0, awaiting_reason=0,
+                )
+                await self._edit_approval_message(
+                    updated,
+                    "✏️ Revisi owner siap — tekan Approve untuk kirim atau Reject untuk abaikan.",
+                    remove_buttons=False,
+                )
+                self.log(f"approval {approval['id']} revised via reply (awaiting approval)")
+                return True
             self.log(f"approval {approval['id']} {decision['status']} via reply")
-            await self._finalize(approval["id"], True, final_text, "edit" if decision["status"] == "revised" else "reply-approve")
+            await self._finalize(approval["id"], True, final_text, "reply-approve")
             return True
         return False
 

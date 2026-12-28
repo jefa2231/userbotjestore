@@ -15,7 +15,7 @@ _APPROVAL_FIELDS = {
     "confidence", "reason", "status", "tg_message_id", "tg_chat_id",
     "awaiting_edit", "created_at", "decided_at", "sent_at", "error",
     "source_link", "original_text", "msg_ids", "reply_to_msg_id",
-    "awaiting_reason",
+    "awaiting_reason", "suggested_text",
 }
 
 
@@ -75,7 +75,8 @@ class StateStore:
                         source_link TEXT NOT NULL DEFAULT '',
                         original_text TEXT NOT NULL DEFAULT '',
                         msg_ids TEXT NOT NULL DEFAULT '',
-                        reply_to_msg_id INTEGER
+                        reply_to_msg_id INTEGER,
+                        suggested_text TEXT NOT NULL DEFAULT ''
                     );
                     CREATE TABLE IF NOT EXISTS corrections (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -133,6 +134,7 @@ class StateStore:
                     ("msg_ids", "TEXT NOT NULL DEFAULT ''"),
                     ("reply_to_msg_id", "INTEGER"),
                     ("awaiting_reason", "INTEGER NOT NULL DEFAULT 0"),
+                    ("suggested_text", "TEXT NOT NULL DEFAULT ''"),
                 ):
                     if col not in cols:
                         conn.execute(f"ALTER TABLE approvals ADD COLUMN {col} {ddl}")
