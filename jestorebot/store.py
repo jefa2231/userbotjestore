@@ -444,32 +444,6 @@ class StateStore:
         scored.sort(key=lambda x: x[0], reverse=True)
         return [r for _, r in scored[: max(1, int(limit))]]
 
-    # --- owner cooldown after manual reply --------------------------------
-    def mark_owner_reply(self, chat_id: int, now: float | None = None) -> None:
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute(
-                    "INSERT INTO owner_activity(chat_id, last_owner_at) VALUES(?,?) "
-                    "ON CONFLICT(chat_id) DO UPDATE SET last_owner_at=excluded.last_owner_at",
-                    (int(chat_id), _now(now)),
-                )
-                conn.commit()
-            finally:
-                conn.close()
-
-    def owner_cooldown_active(self, chat_id: int, now: float | None = None, timeout: float = 600.0) -> bool:
-        with self._lock:
-            conn = self._connect()
-            try:
-                row = conn.execute("SELECT last_owner_at FROM owner_activity WHERE chat_id=?", (int(chat_id),)).fetchone()
-                if not row:
-                    return False
-                elapsed = _now(now) - float(row["last_owner_at"])
-                return 0 <= elapsed < float(timeout)
-            finally:
-                conn.close()
-
     def import_history_examples(self, history_db_path, allowed_chat_ids, reseller_ids=frozenset(), max_pairs_per_chat: int = 5000) -> int:
         """Impor pasangan masuk -> balasan manual owner dari history.sqlite3.
 

@@ -107,23 +107,23 @@ class StoreTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_disapprove_pause_expires_after_30_min_without_activity(self):
+    def test_disapprove_pause_expires_after_10_min_without_activity(self):
         now = 1_000_000.0
         self.store.pause_chat(55, now)
         self.assertTrue(self.store.is_paused(55, now + 10))
-        # aktivitas memperpanjang 30 menit dari aktivitas terakhir
-        self.assertTrue(self.store.is_paused(55, now + 1700))
-        self.assertTrue(self.store.is_paused(55, now + 3400))  # 1700s sejak aktivitas terakhir
-        # 30 menit tanpa aktivitas -> resume
-        self.assertFalse(self.store.is_paused(55, now + 3400 + 1800))
-        self.assertIsNone(self.store.pause_status(55, now + 9000))
+        # aktivitas memperpanjang 10 menit dari aktivitas terakhir
+        self.assertTrue(self.store.is_paused(55, now + 590))
+        self.assertTrue(self.store.is_paused(55, now + 1180))  # 590s sejak aktivitas terakhir
+        # 10 menit tanpa aktivitas -> resume
+        self.assertFalse(self.store.is_paused(55, now + 1180 + 600))
+        self.assertIsNone(self.store.pause_status(55, now + 3000))
 
     def test_touch_outgoing_extends_pause(self):
         now = 1000.0
         self.store.pause_chat(77, now)
-        self.store.touch_chat(77, now + 1790)
-        self.assertTrue(self.store.is_paused(77, now + 1800, touch=False))
-        self.assertFalse(self.store.is_paused(77, now + 1790 + 1801, touch=False))
+        self.store.touch_chat(77, now + 590)
+        self.assertTrue(self.store.is_paused(77, now + 600, touch=False))
+        self.assertFalse(self.store.is_paused(77, now + 590 + 601, touch=False))
 
     def test_dedupe_and_corrections(self):
         self.assertTrue(self.store.mark_processed(10, 5, 1.0))
@@ -570,7 +570,8 @@ class DaemonTests(unittest.TestCase):
             await self._send(FakeEvent(555, "halo kak", msg_id=2))
             await asyncio.sleep(0.05)
             self.assertEqual(self.client.sent, [])
-            # simulasi 30 menit tanpa aktivitas
+            # simulasi lewat 10 menit tanpa aktivitas
+            self.assertEqual(cfg.DISAPPROVE_TIMEOUT_SEC, 600.0)
             self.store.pause_chat(555, time.time() - cfg.DISAPPROVE_TIMEOUT_SEC - 5)
             await self._send(FakeEvent(555, "halo kak", msg_id=3))
             await asyncio.sleep(0.08)
@@ -748,7 +749,6 @@ class DaemonTests(unittest.TestCase):
             await self._send(FakeEvent(555, "40rb aja kak, mau langsung order?", out=True, msg_id=2))
             examples = self.store.owner_examples()
             self.assertTrue(any("1 minggu" in e["question"] and "40rb aja" in e["answer"] for e in examples))
-            self.assertFalse(self.store.owner_cooldown_active(555))
             before = len(self.client.sent)
             await self._send(FakeEvent(555, "kak web berapa?", msg_id=3))
             await asyncio.sleep(0.08)
@@ -764,31 +764,15 @@ class DaemonTests(unittest.TestCase):
         asyncio.run(scenario())
         self.assertEqual(self.client.sent, [(-1003876421426, "siap kak")])
 
-    def test_owner_cooldown_optional_for_private_chat(self):
-        old = cfg.OWNER_COOLDOWN_SEC
-        cfg.OWNER_COOLDOWN_SEC = 600.0
-        try:
-            async def scenario():
-                await self._send(FakeEvent(556, "kak web berapa?", msg_id=1))
-                await asyncio.sleep(0.08)
-                await self._send(FakeEvent(556, "40rb aja kak", out=True, msg_id=2))
-                self.assertTrue(self.store.owner_cooldown_active(556))
-                before = len(self.client.sent)
-                await self._send(FakeEvent(556, "kak web berapa?", msg_id=3))
-                await asyncio.sleep(0.08)
-                self.assertEqual(len(self.client.sent), before)
-            asyncio.run(scenario())
-        finally:
-            cfg.OWNER_COOLDOWN_SEC = old
-
-    def test_owner_manual_reply_cancels_pending_debounce(self):
+    def test_owner_manual_reply_does_not_cancel_pending_reply(self):
         async def scenario():
             await self._send(FakeEvent(556, "kak web phishing 1 minggu berapa?", msg_id=10))
-            # Owner menjawab manual sebelum debounce selesai: draft bot dibatalkan.
+            # Owner menjawab manual sebelum debounce selesai: contoh owner tetap
+            # disimpan, tapi bot tetap auto-reply karena tidak ada /disapprove.
             await self._send(FakeEvent(556, "40rb aja kak, mau langsung order?", out=True, msg_id=11))
             await asyncio.sleep(0.08)
-            self.assertEqual(self.client.sent, [])
-            self.assertEqual(len(self.approval.requests), 0)
+            self.assertEqual(self.client.sent, [(556, "siap kak")])
+            self.assertTrue(self.store.owner_examples())
         asyncio.run(scenario())
 
     def test_catalog_can_be_edited_via_products_json(self):

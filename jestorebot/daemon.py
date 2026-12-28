@@ -3,7 +3,7 @@
 Fitur:
 - membalas private chat (semua) + 2 grup JeStore yang diizinkan saja
 - debounce pesan beruntun supaya dijawab sekali
-- `/disapprove` (dari akun owner) menjeda auto-reply sampai 30 menit tanpa
+- `/disapprove` (dari akun owner) menjeda auto-reply sampai 10 menit tanpa
   aktivitas keluar/masuk di chat tersebut; aktivitas berikutnya melanjutkan
 - draft ragu dikirim ke grup approval dengan tombol Approve/Reject/Edit
 - belajar (export + learn) tiap jam dari chat yang diizinkan
@@ -299,7 +299,7 @@ class AutoReplyDaemon:
             return
 
         now = time.time()
-        # Aktivitas masuk saat pause memperpanjang timer 30 menit.
+        # Aktivitas masuk saat pause memperpanjang timer 10 menit.
         if self.store.is_paused(chat_id, now):
             self.log(f"paused chat={chat_id} incoming ignored")
             return
@@ -327,21 +327,7 @@ class AutoReplyDaemon:
             del pending[:-10]
         if msg_id:
             buf["ids"].append(msg_id)
-        # Cooldown chat-wide hanya opt-in (default 0) dan hanya untuk private
-        # chat. Di grup owner sering ikut ngobrol; kalau itu me-mute seluruh
-        # grup, auto-reply mati terus selama owner aktif.
-        cooldown_sec = max(0.0, float(getattr(cfgmod, "OWNER_COOLDOWN_SEC", 0.0) or 0.0))
-        if (
-            is_private
-            and cooldown_sec > 0
-            and self.store.owner_cooldown_active(chat_id, now, cooldown_sec)
-        ):
-            self._buffers.pop(chat_id, None)
-            self.log(
-                f"owner baru balas manual chat={chat_id}; bot cooldown "
-                f"{int(cooldown_sec)}s, pesan disimpan untuk belajar"
-            )
-            return
+        # Satu-satunya pause auto-reply adalah command /disapprove.
         old_task = buf.get("task")
         if old_task and not old_task.done():
             old_task.cancel()
@@ -373,18 +359,8 @@ class AutoReplyDaemon:
             return
         if not text.strip() or engine.is_disapprove_command(text) or not self._is_target_chat(chat_id, is_private):
             return
-        # Balasan manual owner: cooldown opsional (default nonaktif) supaya
-        # bot nggak langsung nimbrung di private chat.
-        cooldown_sec = max(0.0, float(getattr(cfgmod, "OWNER_COOLDOWN_SEC", 0.0) or 0.0))
-        if is_private and cooldown_sec > 0:
-            self.store.mark_owner_reply(chat_id, now)
-        # Batalkan draft yang masih menunggu debounce; kalau tidak, bot tetap
-        # mengirim auto-reply sesudah owner menjawab manual.
-        buf = self._buffers.pop(chat_id, None)
-        if buf:
-            task = buf.get("task")
-            if task and not task.done():
-                task.cancel()
+        # Owner membalas manual tetap dipelajari sebagai contoh, tapi tidak
+        # mematikan auto-reply. Hanya /disapprove yang menjeda bot.
         pending = self._last_incoming.pop(chat_id, [])
         question = "\n".join(pending).strip()
         if not question:
