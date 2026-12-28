@@ -124,6 +124,7 @@ class ApprovalService:
         chat_id: int = cfgmod.APPROVAL_GROUP_ID,
         poll_timeout: int = cfgmod.APPROVAL_POLL_TIMEOUT,
         logger=None,
+        rewrite_reply=None,
     ):
         self.api = api
         self.store = store
@@ -131,6 +132,8 @@ class ApprovalService:
         self.chat_id = int(chat_id)
         self.poll_timeout = int(poll_timeout)
         self.log = logger or (lambda *a, **k: None)
+        # rewrite_reply(approval, owner_correction) -> teks final yang dirapikan AI.
+        self.rewrite_reply = rewrite_reply
 
     async def send_request(self, approval_id: str) -> int:
         approval = self.store.get_approval(approval_id)
@@ -209,10 +212,23 @@ class ApprovalService:
             return
         if not final_text:
             return
+        outgoing = final_text
+        if source == "edit" and callable(self.rewrite_reply):
+            try:
+                res = self.rewrite_reply(dict(approval), final_text)
+                if inspect.isawaitable(res):
+                    res = await res
+                polished = str(res or "").strip()
+                if polished:
+                    outgoing = polished
+                    self.log(f"approval {approval_id} koreksi dirapikan AI ({len(final_text)} -> {len(outgoing)} chars)")
+            except Exception as exc:
+                self.log(f"approval {approval_id} rewrite gagal, pakai teks owner: {type(exc).__name__}: {str(exc)[:120]}")
         self.store.update_approval(
-            approval_id, status="approved", final_text=final_text, decided_at=now, awaiting_edit=0
+            approval_id, status="approved", final_text=outgoing, decided_at=now, awaiting_edit=0
         )
         updated = self.store.get_approval(approval_id)
+        final_text = outgoing
         try:
             res = self.send_to_customer(int(updated["chat_id"]), final_text)
             if inspect.isawaitable(res):

@@ -149,7 +149,38 @@ class AutoReplyDaemon:
             self._send_to_chat,
             chat_id=cfgmod.APPROVAL_GROUP_ID,
             logger=lambda msg: self.log(str(msg)),
+            rewrite_reply=self._rewrite_owner_correction,
         )
+
+    async def _rewrite_owner_correction(self, approval: dict, owner_text: str) -> str:
+        """Rapikan koreksi mentah owner jadi balasan customer yang natural.
+
+        Dipakai saat owner memakai tombol Edit lalu reply pesan approval.
+        Teks owner = sumber fakta yang wajib dipertahankan; AI hanya merapikan
+        gaya/kalimatnya mengikuti gaya owner dan fakta bisnis terbaru.
+        """
+        question = str(approval.get("question") or "").strip()
+        lang = str(approval.get("language") or "id")
+        memory = self._read_memory()
+        base = engine.build_system_prompt(lang, memory)
+        user = (
+            f"Chat: {approval.get('chat_title') or approval.get('chat_id')}\n"
+            f"Pesan customer:\n{question}\n\n"
+            f"Koreksi/fakta dari owner (WAJIB jadi sumber utama, jangan diubah angkanya):\n{owner_text}\n\n"
+            "Tulis ULANG koreksi owner itu menjadi satu balasan customer yang siap kirim: "
+            "singkat, natural, gaya owner (huruf kecil, santai, campur istilah secukupnya), "
+            "JANGAN menyalin mentah kata-per-kata kalimat owner dan JANGAN menyebut 'owner' atau 'koreksi'. "
+            "Semua angka, harga, tanggal, dan syarat harus tetap akurat sesuai teks owner. "
+            "Jawab HANYA JSON {\"confidence\": 1.0, \"reply\": \"...\", \"reason\": \"polish\"}."
+        )
+        raw = self.ai.generate(base + "\n\n" + user)
+        if inspect.isawaitable(raw):
+            raw = await raw
+        parsed = engine.parse_ai_output(str(raw))
+        reply = engine.clean_reply(str(parsed.get("reply") or ""))
+        if not reply:
+            raise RuntimeError("AI mengembalikan balasan kosong")
+        return reply
 
     async def shutdown(self) -> None:
         self.stop_event.set()

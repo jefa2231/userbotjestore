@@ -27,6 +27,9 @@ class EngineAndFaqTests(unittest.TestCase):
 
     def test_faq_match_price_demo_warranty_own_script_error_payment(self):
         self.assertEqual(faq.match_faq("kak website nya berapa harga nya?"), "website_price")
+        self.assertEqual(faq.match_faq("1d 1user"), "proxy_price")
+        self.assertEqual(faq.match_faq("harga proxy 1 minggu berapa?"), "proxy_price")
+        self.assertIn("30k", faq.fallback_answer("proxy_price", "id"))
         self.assertEqual(faq.match_faq("ada demo template ga?"), "demo_script")
         self.assertEqual(faq.match_faq("garansi website berapa lama"), "warranty")
         self.assertEqual(faq.match_faq("saya mau pakai script sendiri bisa?"), "own_script")
@@ -191,6 +194,39 @@ class ApprovalServiceTests(unittest.TestCase):
         self.assertEqual(self.store.get_approval(rec["id"])["status"], "sent")
         rows = self.store.recent_corrections(5)
         self.assertEqual(rows[-1]["corrected_text"], "tunggu owner cek dulu ya kak")
+
+    def test_edit_reply_is_polished_by_rewriter_not_copied_raw(self):
+        seen = []
+        async def rewriter(approval, owner_text):
+            seen.append((approval["question"], owner_text))
+            return "proxy 1 hari 30k, 1 minggu 120k, 1 bulan 300k ya kak, januari 2027 jadi 350k"
+        self.service.rewrite_reply = rewriter
+        rec = self.store.create_approval(10, "mrfatulalit", "1d 1user", "untuk 1 hari nanti owner kabarin", "id", 0.4, "low")
+        asyncio.run(self.service.send_request(rec["id"]))
+        raw = "Yang dia maksud adalah proxy, jadi harga proxy tuh 1 hari 30k, 1 minggu 120k, 1 bulan 350k (untuk yang 350k akan berlaku dari januari 2027) untuk sekarang masih 300k"
+        asyncio.run(self.service.handle_update({"update_id": 2, "message": {
+            "from": {"id": cfg.OWNER_USER_ID}, "text": raw, "reply_to_message": {"message_id": 321}}}))
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][0], "1d 1user")
+        self.assertEqual(self.sent[-1][0], 10)
+        self.assertNotEqual(self.sent[-1][1], raw)
+        self.assertIn("350k", self.sent[-1][1])
+        self.assertIn("300k", self.sent[-1][1])
+        got = self.store.get_approval(rec["id"])
+        self.assertEqual(got["status"], "sent")
+        self.assertEqual(got["final_text"], self.sent[-1][1])
+        self.assertEqual(self.store.recent_corrections(5)[-1]["corrected_text"], raw)
+
+    def test_edit_reply_rewriter_failure_falls_back_to_owner_text(self):
+        async def broken(approval, owner_text):
+            raise RuntimeError("AI down")
+        self.service.rewrite_reply = broken
+        rec = self.store.create_approval(10, "Budi", "q", "d", "id", 0.4, "low")
+        asyncio.run(self.service.send_request(rec["id"]))
+        asyncio.run(self.service.handle_update({"update_id": 3, "message": {
+            "from": {"id": cfg.OWNER_USER_ID}, "text": "jawaban revisi owner", "reply_to_message": {"message_id": 321}}}))
+        self.assertEqual(self.sent[-1], (10, "jawaban revisi owner"))
+        self.assertEqual(self.store.get_approval(rec["id"])["status"], "sent")
 
     def test_non_owner_callback_rejected(self):
         rec = self.store.create_approval(10, "q", "d", "id", "id", 0.4, "low")

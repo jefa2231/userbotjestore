@@ -9,6 +9,25 @@ import re
 
 FAQ_ENTRIES: list[dict] = [
     {
+        "key": "proxy_price",
+        "facts": [
+            "Harga PROXY (bukan website): 1 hari 30.000 IDR, 1 minggu 120.000 IDR, 1 bulan 300.000 IDR untuk sekarang.",
+            "Harga proxy 1 bulan 350.000 IDR baru berlaku mulai Januari 2027.",
+            "Kalau pelanggan hanya menyebut '1d 1user' atau '1 hari' tanpa kata website, itu maksudnya PROXY, bukan website.",
+        ],
+        "keywords": [
+            "harga proxy", "proxy berapa", "proxy nya berapa", "proxy brp", "proxy price",
+            "price proxy", "1d 1user", "1d 1 user", "1 hari 1user", "1h 1user",
+            "1 minggu 1user", "1 bulan 1user", "paket proxy", "proxy 1 hari", "proxy 1 minggu",
+            "proxy 1 bulan", "代理价格", "代理多少钱",
+        ],
+        "fallback": {
+            "id": "proxy 1 hari 30k, 1 minggu 120k, 1 bulan 300k ya kak (1 bulan jadi 350k mulai januari 2027)",
+            "en": "proxy is 30k IDR for 1 day, 120k IDR for 1 week, 300k IDR for 1 month (1 month becomes 350k from January 2027)",
+            "zh": "代理 1 天 30k，1 周 120k，1 个月 300k（2027 年 1 月起 1 个月 350k）",
+        },
+    },
+    {
         "key": "website_price",
         "facts": [
             "Harga website: 40.000 IDR untuk 1 minggu, 80.000 IDR untuk 1 bulan.",
@@ -110,7 +129,7 @@ FAQ_ENTRIES: list[dict] = [
 
 # Urutan penting: pembayaran dicek sebelum error supaya \"tidak bisa bayar\"
 # tidak salah masuk ke FAQ error.
-_PRIORITY = ("payment", "website_price", "warranty", "own_script", "demo_script", "error")
+_PRIORITY = ("payment", "proxy_price", "website_price", "warranty", "own_script", "demo_script", "error")
 
 
 def _norm(text: str) -> str:
@@ -134,6 +153,11 @@ def match_faq(text: str) -> str | None:
             best_key, best_score = entry["key"], score
     if best_score > 0:
         return best_key
+    # Proxy sering ditanya singkat: "1d 1user", "1 hari", "proxy berapa".
+    if ("proxy" in norm or "代理" in norm or re.search(r"\b1\s*d\b", norm) or re.search(r"\b1\s*hari\b", norm)) and any(
+        w in norm for w in ("berapa", "harga", "price", "biaya", "cost", "1user", "1 user", "30k", "berapa lama", "多少钱", "价格")
+    ):
+        return "proxy_price"
     # Pola harga umum: "web/website ... berapa/harga" termasuk variasi "nya".
     if ("website" in norm or "web" in norm) and any(
         w in norm for w in ("berapa", "harga", "price", "biaya", "cost", "多少钱", "价格")
