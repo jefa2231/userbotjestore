@@ -70,6 +70,25 @@ def _shorten(text: str, max_len: int) -> str:
     return raw[: max(0, max_len - 3)].rstrip() + "..."
 
 
+def build_chat_link(chat_id: int, message_id: int | None = None) -> str:
+    """Deep link ke chat/message: grup pakai t.me/c/<internal>/<msg>, private pakai tg://openmessage."""
+    cid = int(chat_id or 0)
+    mid = int(message_id or 0)
+    if cid < 0:
+        raw = str(abs(cid))
+        internal = raw[3:] if raw.startswith("100") and len(raw) > 3 else raw
+        link = f"https://t.me/c/{internal}"
+        if mid > 0:
+            link += f"/{mid}"
+        return link
+    if cid > 0:
+        link = f"tg://openmessage?user_id={cid}"
+        if mid > 0:
+            link += f"&message_id={mid}"
+        return link
+    return ""
+
+
 def _keyboard(approval_id: str) -> dict:
     return {
         "inline_keyboard": [
@@ -86,7 +105,17 @@ def _keyboard(approval_id: str) -> dict:
 
 def format_approval_text(approval: dict) -> str:
     title = str(approval.get("chat_title") or "").strip() or f"chat {approval.get('chat_id')}"
-    question = _shorten(approval.get("question") or "(kosong)", 1400)
+    chat_id = int(approval.get("chat_id") or 0)
+    ids_raw = str(approval.get("msg_ids") or "").strip()
+    last_mid = 0
+    if ids_raw:
+        try:
+            last_mid = int(ids_raw.split(",")[-1])
+        except (TypeError, ValueError):
+            last_mid = 0
+    link = str(approval.get("source_link") or "").strip() or build_chat_link(chat_id, last_mid or None)
+    original = str(approval.get("original_text") or approval.get("question") or "").strip()
+    question = _shorten(original or "(kosong)", 1400)
     draft = _shorten(approval.get("draft") or "(kosong)", 1400)
     try:
         conf = float(approval.get("confidence") or 0.0)
@@ -95,10 +124,11 @@ def format_approval_text(approval: dict) -> str:
     reason = _shorten(approval.get("reason") or "-", 160)
     return (
         "🔔 KONFIRMASI BALASAN\n\n"
-        f"Chat: {title} ({approval.get('chat_id')})\n"
+        f"Chat: {title} ({chat_id})\n"
+        f"Link chat: {link or '-'}\n"
         f"Bahasa: {approval.get('language', 'id')} | confidence: {conf:.2f}\n"
         f"Alasan: {reason}\n\n"
-        f"Pertanyaan:\n{question}\n\n"
+        f"Teks asli customer:\n{question}\n\n"
         f"Draft balasan:\n{draft}\n\n"
         "✅ Approve = kirim draft  |  ❌ Reject = abaikan\n"
         "✏️ Edit = reply pesan ini dengan balasan yang benar."

@@ -267,9 +267,10 @@ class AutoReplyDaemon:
         title = _display_name(chat) or _display_name(sender) or str(chat_id)
         buf = self._buffers.get(chat_id)
         if buf is None:
-            buf = {"texts": [], "ids": [], "title": title, "is_private": is_private, "task": None}
+            buf = {"texts": [], "raw_texts": [], "ids": [], "title": title, "is_private": is_private, "task": None}
             self._buffers[chat_id] = buf
         buf["texts"].append(text)
+        buf["raw_texts"].append(str(raw or ""))
         if msg_id:
             buf["ids"].append(msg_id)
         buf["title"] = title or buf["title"]
@@ -356,6 +357,10 @@ class AutoReplyDaemon:
             self.log(f"auto-reply terkirim chat={chat_id} lang={lang} conf={decision.get('confidence', 0):.2f}")
             return
 
+        msg_ids = [int(x) for x in (buf.get("ids") or []) if x]
+        last_mid = msg_ids[-1] if msg_ids else None
+        original_text = "\n".join(str(x) for x in (buf.get("raw_texts") or [])) or question
+        source_link = approval_mod.build_chat_link(chat_id, last_mid)
         record = self.store.create_approval(
             chat_id=chat_id,
             chat_title=title,
@@ -364,6 +369,9 @@ class AutoReplyDaemon:
             language=lang,
             confidence=float(decision.get("confidence") or 0.0),
             reason=str(decision.get("reason") or "low_confidence"),
+            source_link=source_link,
+            original_text=original_text,
+            msg_ids=",".join(str(x) for x in msg_ids),
         )
         self.log(f"approval dibuat id={record['id']} chat={chat_id} reason={record['reason']}")
         if self.approval_service is not None:

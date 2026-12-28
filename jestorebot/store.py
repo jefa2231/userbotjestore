@@ -13,6 +13,7 @@ _APPROVAL_FIELDS = {
     "chat_id", "chat_title", "question", "draft", "final_text", "language",
     "confidence", "reason", "status", "tg_message_id", "tg_chat_id",
     "awaiting_edit", "created_at", "decided_at", "sent_at", "error",
+    "source_link", "original_text", "msg_ids",
 }
 
 
@@ -67,7 +68,10 @@ class StateStore:
                         created_at REAL NOT NULL,
                         decided_at REAL,
                         sent_at REAL,
-                        error TEXT NOT NULL DEFAULT ''
+                        error TEXT NOT NULL DEFAULT '',
+                        source_link TEXT NOT NULL DEFAULT '',
+                        original_text TEXT NOT NULL DEFAULT '',
+                        msg_ids TEXT NOT NULL DEFAULT ''
                     );
                     CREATE TABLE IF NOT EXISTS corrections (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -77,6 +81,14 @@ class StateStore:
                     );
                     """
                 )
+                cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(approvals)").fetchall()}
+                for col, ddl in (
+                    ("source_link", "TEXT NOT NULL DEFAULT ''"),
+                    ("original_text", "TEXT NOT NULL DEFAULT ''"),
+                    ("msg_ids", "TEXT NOT NULL DEFAULT ''"),
+                ):
+                    if col not in cols:
+                        conn.execute(f"ALTER TABLE approvals ADD COLUMN {col} {ddl}")
                 conn.commit()
             finally:
                 conn.close()
@@ -173,6 +185,9 @@ class StateStore:
         confidence: float = 0.0,
         reason: str = "",
         now: float | None = None,
+        source_link: str = "",
+        original_text: str = "",
+        msg_ids: str = "",
     ) -> dict:
         approval_id = uuid.uuid4().hex[:10]
         ts = _now(now)
@@ -180,11 +195,11 @@ class StateStore:
             conn = self._connect()
             try:
                 conn.execute(
-                    "INSERT INTO approvals(id, chat_id, chat_title, question, draft, language, confidence, reason, status, created_at) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO approvals(id, chat_id, chat_title, question, draft, language, confidence, reason, status, created_at, source_link, original_text, msg_ids) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (approval_id, int(chat_id), str(chat_title or "")[:200], str(question or "")[:3500],
                      str(draft or "")[:3500], str(language or "id"), float(confidence or 0), str(reason or "")[:300],
-                     "pending", ts),
+                     "pending", ts, str(source_link or "")[:500], str(original_text or "")[:3500], str(msg_ids or "")[:500]),
                 )
                 conn.commit()
             finally:

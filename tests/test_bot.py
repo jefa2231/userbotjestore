@@ -159,6 +159,24 @@ class ApprovalServiceTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_format_includes_chat_link_and_original_text_for_private_and_group(self):
+        priv = {"id": "a1", "chat_id": 5959751892, "chat_title": "KAA", "question": "Vda brp om",
+                "draft": "vda belum ada harga", "language": "id", "confidence": 0.4, "reason": "ragu",
+                "original_text": "Vda brp om", "msg_ids": "55", "source_link": ""}
+        text = ap.format_approval_text(priv)
+        self.assertIn("tg://openmessage?user_id=5959751892", text)
+        self.assertIn("Teks asli customer:", text)
+        self.assertIn("Vda brp om", text)
+        self.assertIn("Link chat:", text)
+        self.assertEqual(ap.build_chat_link(5959751892, 55), "tg://openmessage?user_id=5959751892&message_id=55")
+        self.assertEqual(ap.build_chat_link(-1003876421426, 77), "https://t.me/c/3876421426/77")
+        grp = {"id": "a2", "chat_id": -1003876421426, "chat_title": "JeStore Proxy Groups",
+               "question": "web phishing brp", "draft": "40k", "language": "id", "confidence": 0.9,
+               "reason": "x", "original_text": "web phishing brp", "msg_ids": "12,77", "source_link": ""}
+        gtext = ap.format_approval_text(grp)
+        self.assertIn("https://t.me/c/3876421426/77", gtext)
+        self.assertIn("Teks asli customer:\nweb phishing brp", gtext)
+
     def test_send_request_has_inline_buttons_and_message_id(self):
         rec = self.store.create_approval(10, "Budi", "web berapa?", "40rb kak", "id", 0.4, "low")
         msg_id = asyncio.run(self.service.send_request(rec["id"]))
@@ -392,6 +410,9 @@ class DaemonTests(unittest.TestCase):
         rec = self.store.list_approvals()[0]
         self.assertEqual(rec["status"], "pending")
         self.assertEqual(rec["draft"], "mungkin 40rb")
+        self.assertIn("tg://openmessage?user_id=555", rec["source_link"])
+        self.assertEqual(rec["original_text"], "ada diskon ga kak?")
+        self.assertEqual(rec["msg_ids"], "1")
 
     def test_ai_error_with_faq_uses_fallback_without_approval(self):
         self.ai.error = RuntimeError("AI down")
