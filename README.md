@@ -95,7 +95,7 @@ Setelah `install-windows`, reboot lalu login Windows: watchdog jalan otomatis (T
 - `JESTORE_OPENCODE_CLI` — path `opencode-cli.exe` kalau tidak terdeteksi otomatis
 - `JESTORE_AI_PORT` — port server AI lokal (default 28995)
 - `JESTORE_AI_MODEL` — model utama (default `deepseek-v4.1-flash-free`)
-- `JESTORE_AI_FALLBACK_MODELS` — daftar model cadangan dipisah koma saat model utama kena limit 503 (default: model gratis lain di provider `opencode`)
+- `JESTORE_AI_FALLBACK_MODELS` — daftar model cadangan dipisah koma kalau model utama tetap kena limit setelah retry (default: model gratis lain di provider `opencode`; model utama diulang dengan jeda 5/10/20/40 detik dulu karena limit free-tier reset otomatis)
 - `JESTORE_APPROVAL_BOT_TOKEN` — override token bot approval
 - `JESTORE_CONFIDENCE_THRESHOLD` — ambang confidence kirim langsung (default 0.72)
 

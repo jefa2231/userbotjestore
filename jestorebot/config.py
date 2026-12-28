@@ -44,6 +44,9 @@ AI_FALLBACK_MODELS = os.getenv(
 )
 AI_PROVIDER = "opencode"
 AI_TIMEOUT_SEC = 120
+# Saat model utama kena limit gratis, tunggu dan ulangi model yang sama dulu
+# (limit OpenCode Infinite reset otomatis). Total delay default 75 detik.
+AI_LIMIT_RETRY_DELAYS = (5.0, 10.0, 20.0, 40.0)
 
 
 def default_data_dir() -> Path:

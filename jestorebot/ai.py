@@ -60,6 +60,7 @@ class OpenCodeAI:
         exe_path: str | None = None,
         default_timeout: float | None = None,
         fallback_models: list[str] | str | None = None,
+        limit_retry_delays: tuple[float, ...] | list[float] | None = None,
     ):
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -75,6 +76,8 @@ class OpenCodeAI:
         for name in [self.model, *fallbacks]:
             if name and name not in self.models:
                 self.models.append(name)
+        raw_delays = cfgmod.AI_LIMIT_RETRY_DELAYS if limit_retry_delays is None else limit_retry_delays
+        self.limit_retry_delays = [max(0.0, float(x)) for x in (raw_delays or [])]
         self.provider = provider or cfgmod.AI_PROVIDER
         self.exe_path = exe_path or ""
         self.timeout = float(default_timeout or cfgmod.AI_TIMEOUT_SEC)
@@ -233,7 +236,7 @@ class OpenCodeAI:
             except AIError as exc:
                 last_err = exc
                 # Restart server cuma untuk gangguan transport/server lokal.
-                # HTTP 5xx dari model (mis. limit gratis) langsung rotasi model.
+                # HTTP 5xx dari model ditangani generate(): tunggu lalu ulang model utama.
                 if attempt == 0 and ("request gagal" in str(exc) or "Server AI" in str(exc)):
                     self.stop()
                     time.sleep(0.5)
@@ -247,11 +250,46 @@ class OpenCodeAI:
                         pass
         raise last_err or AIError("AI gagal")
 
+    @staticmethod
+    def _is_limit_error(exc: Exception) -> bool:
+        text = str(exc).lower()
+        return (
+            "free usage limit" in text
+            or "free limit" in text
+            or "limit reached" in text
+            or "rate limit" in text
+            or "quota" in text
+        )
+
     def generate(self, prompt: str, timeout: float | None = None) -> str:
-        """Kirim prompt ke server AI; rotasi ke model gratis cadangan bila model utama gagal."""
+        """Kirim prompt ke server AI.
+
+        Model utama diulang dulu dengan jeda saat kena free limit (limit reset
+        otomatis); model cadangan baru dipakai kalau model utama tetap gagal.
+        """
         wait = float(timeout or self.timeout)
         errors: list[str] = []
-        for idx, model_id in enumerate(self.models):
+        primary = self.models[0]
+        try:
+            return self._generate_with_model(prompt, primary, wait)
+        except AIError as exc:
+            errors.append(f"{primary}: {exc}")
+            if not self._is_limit_error(exc):
+                raise
+            for idx, delay in enumerate(self.limit_retry_delays):
+                logger.warning(
+                    "AI model %s kena limit, tunggu %.0fs lalu coba lagi (%d/%d)",
+                    primary, delay, idx + 1, len(self.limit_retry_delays),
+                )
+                if delay > 0:
+                    time.sleep(delay)
+                try:
+                    return self._generate_with_model(prompt, primary, wait)
+                except AIError as retry_exc:
+                    errors.append(f"{primary}: {retry_exc}")
+                    if not self._is_limit_error(retry_exc):
+                        raise
+        for idx, model_id in enumerate(self.models[1:], start=1):
             try:
                 return self._generate_with_model(prompt, model_id, wait)
             except AIError as exc:

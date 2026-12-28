@@ -655,13 +655,48 @@ class AIConfigTests(unittest.TestCase):
             ai2 = OpenCodeAI(tmp, port=28996, model="custom-a", fallback_models=["custom-b", "custom-a"])
             self.assertEqual(ai2.models, ["custom-a", "custom-b"])
 
-    def test_ai_generate_rotates_model_on_quota_503(self):
+    def test_ai_generate_waits_and_retries_primary_before_fallback_on_limit(self):
         with tempfile.TemporaryDirectory() as tmp:
-            ai = OpenCodeAI(tmp, port=28996, model="primary-free", fallback_models="backup-free")
+            ai = OpenCodeAI(
+                tmp, port=28996, model="primary-free", fallback_models="backup-free",
+                limit_retry_delays=(0.0, 0.0),
+            )
             seen = []
+            primary_calls = {"n": 0}
 
-            class _Stop(Exception):
-                pass
+            def fake_http(method, path, payload=None, timeout=20.0):
+                seen.append((method, path, payload))
+                if method == "GET" and path == "/api/info":
+                    return {"version": "test"}
+                if method == "POST" and path == "/api/session":
+                    return {"data": {"id": "sid-" + payload["model"]["id"]}}
+                if method == "POST" and path.endswith("/generate"):
+                    model = path.split("/")[3].replace("sid-", "")
+                    if model == "primary-free":
+                        primary_calls["n"] += 1
+                        if primary_calls["n"] < 3:
+                            raise AIError("AI HTTP 503: Free usage limit reached")
+                    return {"data": {"text": "OK"}}
+                if method == "DELETE":
+                    return {}
+                raise AssertionError((method, path))
+
+            ai._http = fake_http
+            self.assertEqual(ai.generate("halo"), "OK")
+            created_models = [
+                p["model"]["id"] for (m, path, p) in seen
+                if m == "POST" and path == "/api/session"
+            ]
+            self.assertEqual(created_models, ["primary-free", "primary-free", "primary-free"])
+            self.assertTrue(any(m == "DELETE" and "sid-primary-free" in path for (m, path, _) in seen))
+
+    def test_ai_generate_falls_back_after_primary_limit_retries_exhausted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ai = OpenCodeAI(
+                tmp, port=28996, model="primary-free", fallback_models="backup-free",
+                limit_retry_delays=(0.0,),
+            )
+            seen = []
 
             def fake_http(method, path, payload=None, timeout=20.0):
                 seen.append((method, path, payload))
@@ -684,9 +719,7 @@ class AIConfigTests(unittest.TestCase):
                 p["model"]["id"] for (m, path, p) in seen
                 if m == "POST" and path == "/api/session"
             ]
-            self.assertEqual(created_models, ["primary-free", "backup-free"])
-            # sesi model yang gagal tetap dibersihkan
-            self.assertTrue(any(m == "DELETE" and "sid-primary-free" in path for (m, path, _) in seen))
+            self.assertEqual(created_models, ["primary-free", "primary-free", "backup-free"])
 
     def test_watchdog_vbs_not_required_in_repo(self):
         from jestorebot import windows
