@@ -740,20 +740,46 @@ class DaemonTests(unittest.TestCase):
         examples = self.store.reseller_examples()
         self.assertTrue(any("setor" in ex["question"] and "besok aku cek" in ex["answer"] for ex in examples))
 
-    def test_owner_manual_reply_is_learned_and_triggers_cooldown(self):
+    def test_owner_manual_reply_is_learned_without_muting_chat(self):
         async def scenario():
             await self._send(FakeEvent(555, "kak web phishing 1 minggu berapa?", msg_id=1))
             await asyncio.sleep(0.08)
-            # owner balas manual (beda dari balasan bot) -> simpan contoh + cooldown
+            # owner balas manual (beda dari balasan bot) -> simpan contoh, chat tidak dimute
             await self._send(FakeEvent(555, "40rb aja kak, mau langsung order?", out=True, msg_id=2))
             examples = self.store.owner_examples()
             self.assertTrue(any("1 minggu" in e["question"] and "40rb aja" in e["answer"] for e in examples))
-            self.assertTrue(self.store.owner_cooldown_active(555))
+            self.assertFalse(self.store.owner_cooldown_active(555))
             before = len(self.client.sent)
-            await self._send(FakeEvent(555, "oke siap", msg_id=3))
+            await self._send(FakeEvent(555, "kak web berapa?", msg_id=3))
             await asyncio.sleep(0.08)
-            self.assertEqual(len(self.client.sent), before)
+            self.assertEqual(len(self.client.sent), before + 1)
+            self.assertEqual(self.client.sent[-1], (555, "siap kak"))
         asyncio.run(scenario())
+
+    def test_owner_group_chat_does_not_mute_bot(self):
+        async def scenario():
+            await self._send(FakeEvent(-1003876421426, "obrolan owner", out=True, msg_id=1, private=False))
+            await self._send(FakeEvent(-1003876421426, "web berapa?", msg_id=2, private=False))
+            await asyncio.sleep(0.08)
+        asyncio.run(scenario())
+        self.assertEqual(self.client.sent, [(-1003876421426, "siap kak")])
+
+    def test_owner_cooldown_optional_for_private_chat(self):
+        old = cfg.OWNER_COOLDOWN_SEC
+        cfg.OWNER_COOLDOWN_SEC = 600.0
+        try:
+            async def scenario():
+                await self._send(FakeEvent(556, "kak web berapa?", msg_id=1))
+                await asyncio.sleep(0.08)
+                await self._send(FakeEvent(556, "40rb aja kak", out=True, msg_id=2))
+                self.assertTrue(self.store.owner_cooldown_active(556))
+                before = len(self.client.sent)
+                await self._send(FakeEvent(556, "kak web berapa?", msg_id=3))
+                await asyncio.sleep(0.08)
+                self.assertEqual(len(self.client.sent), before)
+            asyncio.run(scenario())
+        finally:
+            cfg.OWNER_COOLDOWN_SEC = old
 
     def test_owner_manual_reply_cancels_pending_debounce(self):
         async def scenario():

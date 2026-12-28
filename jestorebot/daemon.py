@@ -327,10 +327,20 @@ class AutoReplyDaemon:
             del pending[:-10]
         if msg_id:
             buf["ids"].append(msg_id)
-        # Kalau owner baru saja balas manual di chat ini, bot jangan ikut nimbrung dulu.
-        if self.store.owner_cooldown_active(chat_id, now, getattr(cfgmod, "OWNER_COOLDOWN_SEC", 600.0)):
+        # Cooldown chat-wide hanya opt-in (default 0) dan hanya untuk private
+        # chat. Di grup owner sering ikut ngobrol; kalau itu me-mute seluruh
+        # grup, auto-reply mati terus selama owner aktif.
+        cooldown_sec = max(0.0, float(getattr(cfgmod, "OWNER_COOLDOWN_SEC", 0.0) or 0.0))
+        if (
+            is_private
+            and cooldown_sec > 0
+            and self.store.owner_cooldown_active(chat_id, now, cooldown_sec)
+        ):
             self._buffers.pop(chat_id, None)
-            self.log(f"owner baru balas manual chat={chat_id}; bot cooldown, pesan disimpan untuk belajar")
+            self.log(
+                f"owner baru balas manual chat={chat_id}; bot cooldown "
+                f"{int(cooldown_sec)}s, pesan disimpan untuk belajar"
+            )
             return
         old_task = buf.get("task")
         if old_task and not old_task.done():
@@ -363,8 +373,11 @@ class AutoReplyDaemon:
             return
         if not text.strip() or engine.is_disapprove_command(text) or not self._is_target_chat(chat_id, is_private):
             return
-        # Balasan manual owner: kasih cooldown biar bot nggak langsung nimbrung.
-        self.store.mark_owner_reply(chat_id, now)
+        # Balasan manual owner: cooldown opsional (default nonaktif) supaya
+        # bot nggak langsung nimbrung di private chat.
+        cooldown_sec = max(0.0, float(getattr(cfgmod, "OWNER_COOLDOWN_SEC", 0.0) or 0.0))
+        if is_private and cooldown_sec > 0:
+            self.store.mark_owner_reply(chat_id, now)
         # Batalkan draft yang masih menunggu debounce; kalau tidak, bot tetap
         # mengirim auto-reply sesudah owner menjawab manual.
         buf = self._buffers.pop(chat_id, None)

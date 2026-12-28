@@ -25,7 +25,9 @@ RESELLER_CHAT_IDS: frozenset[int] = frozenset({8036128342})
 RESELLER_USERNAMES: frozenset[str] = frozenset({"mrfatulalit"})
 
 DISAPPROVE_TIMEOUT_SEC = 1800.0
-OWNER_COOLDOWN_SEC = float(os.getenv("JESTORE_OWNER_COOLDOWN_SEC", "600"))
+# 0 = nonaktif (default). Cooldown hanya opt-in untuk private chat;
+# grup tidak pernah di-mute oleh aktivitas owner.
+OWNER_COOLDOWN_SEC = float(os.getenv("JESTORE_OWNER_COOLDOWN_SEC", "0"))
 DEBOUNCE_SEC = 2.0
 LEARN_INTERVAL_SEC = 3600.0
 APPROVAL_POLL_TIMEOUT = 10
