@@ -13,7 +13,7 @@ _APPROVAL_FIELDS = {
     "chat_id", "chat_title", "question", "draft", "final_text", "language",
     "confidence", "reason", "status", "tg_message_id", "tg_chat_id",
     "awaiting_edit", "created_at", "decided_at", "sent_at", "error",
-    "source_link", "original_text", "msg_ids",
+    "source_link", "original_text", "msg_ids", "reply_to_msg_id",
 }
 
 
@@ -71,7 +71,8 @@ class StateStore:
                         error TEXT NOT NULL DEFAULT '',
                         source_link TEXT NOT NULL DEFAULT '',
                         original_text TEXT NOT NULL DEFAULT '',
-                        msg_ids TEXT NOT NULL DEFAULT ''
+                        msg_ids TEXT NOT NULL DEFAULT '',
+                        reply_to_msg_id INTEGER
                     );
                     CREATE TABLE IF NOT EXISTS corrections (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -94,6 +95,7 @@ class StateStore:
                     ("source_link", "TEXT NOT NULL DEFAULT ''"),
                     ("original_text", "TEXT NOT NULL DEFAULT ''"),
                     ("msg_ids", "TEXT NOT NULL DEFAULT ''"),
+                    ("reply_to_msg_id", "INTEGER"),
                 ):
                     if col not in cols:
                         conn.execute(f"ALTER TABLE approvals ADD COLUMN {col} {ddl}")
@@ -196,6 +198,7 @@ class StateStore:
         source_link: str = "",
         original_text: str = "",
         msg_ids: str = "",
+        reply_to_msg_id: int | None = None,
     ) -> dict:
         approval_id = uuid.uuid4().hex[:10]
         ts = _now(now)
@@ -203,11 +206,12 @@ class StateStore:
             conn = self._connect()
             try:
                 conn.execute(
-                    "INSERT INTO approvals(id, chat_id, chat_title, question, draft, language, confidence, reason, status, created_at, source_link, original_text, msg_ids) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO approvals(id, chat_id, chat_title, question, draft, language, confidence, reason, status, created_at, source_link, original_text, msg_ids, reply_to_msg_id) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (approval_id, int(chat_id), str(chat_title or "")[:200], str(question or "")[:3500],
                      str(draft or "")[:3500], str(language or "id"), float(confidence or 0), str(reason or "")[:300],
-                     "pending", ts, str(source_link or "")[:500], str(original_text or "")[:3500], str(msg_ids or "")[:500]),
+                     "pending", ts, str(source_link or "")[:500], str(original_text or "")[:3500], str(msg_ids or "")[:500],
+                     int(reply_to_msg_id) if reply_to_msg_id else None),
                 )
                 conn.commit()
             finally:

@@ -146,6 +146,7 @@ class ApprovalServiceTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.store = StateStore(Path(self.tmp.name) / "state.sqlite3")
         self.sent = []
+        self.sent_reply_to = []
 
         class FakeAPI:
             def __init__(self):
@@ -157,8 +158,9 @@ class ApprovalServiceTests(unittest.TestCase):
                 return True
 
         self.api = FakeAPI()
-        async def sender(chat_id, text):
+        async def sender(chat_id, text, reply_to=None):
             self.sent.append((chat_id, text))
+            self.sent_reply_to.append((chat_id, reply_to))
         self.service = ap.ApprovalService(self.api, self.store, sender)
 
     def tearDown(self):
@@ -206,6 +208,7 @@ class ApprovalServiceTests(unittest.TestCase):
         handled = asyncio.run(self.service.handle_update(self._callback("ap:" + rec["id"])))
         self.assertTrue(handled)
         self.assertEqual(self.sent, [(10, "40rb kak")])
+        self.assertEqual(self.sent_reply_to[-1], (10, None))
         self.assertEqual(self.store.get_approval(rec["id"])["status"], "sent")
 
     def test_callback_reject_does_not_send(self):
@@ -301,9 +304,11 @@ class FakeAI:
 class FakeClient:
     def __init__(self):
         self.sent = []
+        self.replies = []
         self.messages = []
-    async def send_message(self, chat_id, text):
+    async def send_message(self, chat_id, text, reply_to=None):
         self.sent.append((int(chat_id), text))
+        self.replies.append((int(chat_id), reply_to))
     async def get_entity(self, chat_id):
         return SimpleNamespace(id=chat_id)
     async def get_messages(self, entity, limit=10):
@@ -350,6 +355,7 @@ class DaemonTests(unittest.TestCase):
             await asyncio.sleep(0.08)
         asyncio.run(scenario())
         self.assertEqual(self.client.sent, [(555, "siap kak")])
+        self.assertEqual(self.client.replies, [(555, 1)])
         self.assertEqual(len(self.ai.prompts), 1)
         self.assertIn("40.000 IDR", self.ai.prompts[0])
         self.assertIn("demo.jestore.web.id", self.ai.prompts[0])
@@ -382,6 +388,7 @@ class DaemonTests(unittest.TestCase):
             await asyncio.sleep(0.08)
         asyncio.run(scenario())
         self.assertEqual(self.client.sent, [(-1003876421426, "siap kak")])
+        self.assertEqual(self.client.replies[-1], (-1003876421426, 1))
 
     def test_disapprove_pauses_until_timeout_then_resumes(self):
         async def scenario():
@@ -433,6 +440,7 @@ class DaemonTests(unittest.TestCase):
         self.assertIn("tg://openmessage?user_id=555", rec["source_link"])
         self.assertEqual(rec["original_text"], "ada diskon ga kak?")
         self.assertEqual(rec["msg_ids"], "1")
+        self.assertEqual(rec["reply_to_msg_id"], 1)
 
     def test_ai_error_with_faq_uses_fallback_without_approval(self):
         self.ai.error = RuntimeError("AI down")
@@ -452,6 +460,19 @@ class DaemonTests(unittest.TestCase):
         asyncio.run(scenario())
         self.assertEqual(self.client.sent, [])
         self.assertEqual(len(self.approval.requests), 1)
+
+    def test_group_approval_callback_sends_as_reply_to_original_message(self):
+        self.ai.raw = '{"confidence": 0.4, "reply": "mungkin 40rb", "reason": "ragu"}'
+        async def scenario():
+            await self._send(FakeEvent(-1003876421426, "1d 1user berapa?", msg_id=4242, private=False))
+            await asyncio.sleep(0.08)
+        asyncio.run(scenario())
+        rec = self.store.list_approvals()[0]
+        self.assertEqual(rec["reply_to_msg_id"], 4242)
+        async def run_send():
+            await self.daemon._send_to_chat(rec["chat_id"], "mungkin 40rb", reply_to=rec["reply_to_msg_id"])
+        asyncio.run(run_send())
+        self.assertEqual(self.client.replies[-1], (-1003876421426, 4242))
 
     def test_reseller_chat_learns_owner_reply_and_applies_similar_answer(self):
         self.assertEqual(engine.is_reseller(8036128342), True)

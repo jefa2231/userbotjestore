@@ -268,7 +268,11 @@ class ApprovalService:
         updated = self.store.get_approval(approval_id)
         final_text = outgoing
         try:
-            res = self.send_to_customer(int(updated["chat_id"]), final_text)
+            reply_to = int(updated.get("reply_to_msg_id") or 0) or None
+            try:
+                res = self.send_to_customer(int(updated["chat_id"]), final_text, reply_to=reply_to)
+            except TypeError:
+                res = self.send_to_customer(int(updated["chat_id"]), final_text)
             if inspect.isawaitable(res):
                 await res
         except Exception as exc:

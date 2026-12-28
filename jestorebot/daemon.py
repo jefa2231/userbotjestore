@@ -378,6 +378,8 @@ class AutoReplyDaemon:
             self.log(f"AI error chat={chat_id}: {type(exc).__name__}: {str(exc)[:160]}")
             draft = {"reply": engine.ai_failure_hold(lang), "confidence": 0.0, "reason": "ai_unavailable", "lang": lang}
 
+        msg_ids = [int(x) for x in (buf.get("ids") or []) if x]
+        last_mid = msg_ids[-1] if msg_ids else None
         decision = engine.route_draft(
             draft,
             faq_key=faq_key,
@@ -390,12 +392,10 @@ class AutoReplyDaemon:
             self.log(f"diabaikan (tidak relevan) chat={chat_id} reason={decision.get('reason', '')[:80]}")
             return
         if decision["route"] == "send":
-            await self._send_to_chat(chat_id, decision["text"])
-            self.log(f"auto-reply terkirim chat={chat_id} lang={lang} conf={decision.get('confidence', 0):.2f}")
+            await self._send_to_chat(chat_id, decision["text"], reply_to=last_mid)
+            self.log(f"auto-reply terkirim chat={chat_id} lang={lang} conf={decision.get('confidence', 0):.2f} reply_to={last_mid}")
             return
 
-        msg_ids = [int(x) for x in (buf.get("ids") or []) if x]
-        last_mid = msg_ids[-1] if msg_ids else None
         original_text = "\n".join(str(x) for x in (buf.get("raw_texts") or [])) or question
         source_link = approval_mod.build_chat_link(chat_id, last_mid, username=str(buf.get("username") or ""))
         record = self.store.create_approval(
@@ -409,6 +409,7 @@ class AutoReplyDaemon:
             source_link=source_link,
             original_text=original_text,
             msg_ids=",".join(str(x) for x in msg_ids),
+            reply_to_msg_id=last_mid,
         )
         self.log(f"approval dibuat id={record['id']} chat={chat_id} reason={record['reason']}")
         if self.approval_service is not None:
@@ -417,10 +418,13 @@ class AutoReplyDaemon:
             except Exception as exc:
                 self.log(f"approval request id={record['id']} gagal dikirim: {type(exc).__name__}: {str(exc)[:160]}")
 
-    async def _send_to_chat(self, chat_id: int, text: str) -> None:
+    async def _send_to_chat(self, chat_id: int, text: str, reply_to: int | None = None) -> None:
         if self.client is None:
             raise RuntimeError("Client userbot belum terhubung")
-        await self.client.send_message(int(chat_id), str(text))
+        kwargs = {}
+        if reply_to:
+            kwargs["reply_to"] = int(reply_to)
+        await self.client.send_message(int(chat_id), str(text), **kwargs)
         self._auto_sent[int(chat_id)] = (str(text).strip(), time.time())
 
     async def _recent_context(self, chat_id: int, limit: int = 10) -> list[str]:
