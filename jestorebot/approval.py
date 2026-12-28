@@ -70,22 +70,30 @@ def _shorten(text: str, max_len: int) -> str:
     return raw[: max(0, max_len - 3)].rstrip() + "..."
 
 
-def build_chat_link(chat_id: int, message_id: int | None = None) -> str:
-    """Deep link ke chat/message: grup pakai t.me/c/<internal>/<msg>, private pakai tg://openmessage."""
+def build_chat_link(chat_id: int, message_id: int | None = None, username: str = "") -> str:
+    """Link resmi Telegram yang bisa diklik.
+
+    - Private chat: tg://openmessage?user_id=<id> (format resmi Telethon
+      Message.link; tanpa message_id karena parameter itu tidak dikenali
+      semua client dan bikin link gagal dibuka).
+    - Grup publik (punya username): https://t.me/<username>/<msg_id>.
+    - Grup privat: https://t.me/c/<internal_id>/<msg_id>.
+    """
     cid = int(chat_id or 0)
     mid = int(message_id or 0)
+    uname = str(username or "").strip().lstrip("@")
     if cid < 0:
-        raw = str(abs(cid))
-        internal = raw[3:] if raw.startswith("100") and len(raw) > 3 else raw
-        link = f"https://t.me/c/{internal}"
+        if uname:
+            link = f"https://t.me/{uname}"
+        else:
+            raw = str(abs(cid))
+            internal = raw[3:] if raw.startswith("100") and len(raw) > 3 else raw
+            link = f"https://t.me/c/{internal}"
         if mid > 0:
             link += f"/{mid}"
         return link
     if cid > 0:
-        link = f"tg://openmessage?user_id={cid}"
-        if mid > 0:
-            link += f"&message_id={mid}"
-        return link
+        return f"tg://openmessage?user_id={cid}"
     return ""
 
 
@@ -128,7 +136,7 @@ def format_approval_text(approval: dict) -> str:
         f"Link chat: {link or '-'}\n"
         f"Bahasa: {approval.get('language', 'id')} | confidence: {conf:.2f}\n"
         f"Alasan: {reason}\n\n"
-        f"Teks asli customer:\n{question}\n\n"
+        f"Teks asli pesan:\n{question}\n\n"
         f"Draft balasan:\n{draft}\n\n"
         "✅ Approve = kirim draft  |  ❌ Reject = abaikan\n"
         "✏️ Edit = reply pesan ini dengan balasan yang benar."

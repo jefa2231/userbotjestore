@@ -267,13 +267,14 @@ class AutoReplyDaemon:
         title = _display_name(chat) or _display_name(sender) or str(chat_id)
         buf = self._buffers.get(chat_id)
         if buf is None:
-            buf = {"texts": [], "raw_texts": [], "ids": [], "title": title, "is_private": is_private, "task": None}
+            buf = {"texts": [], "raw_texts": [], "ids": [], "title": title, "is_private": is_private, "username": "", "task": None}
             self._buffers[chat_id] = buf
         buf["texts"].append(text)
         buf["raw_texts"].append(str(raw or ""))
         if msg_id:
             buf["ids"].append(msg_id)
         buf["title"] = title or buf["title"]
+        buf["username"] = str(getattr(chat, "username", "") or "")
         old_task = buf.get("task")
         if old_task and not old_task.done():
             old_task.cancel()
@@ -360,7 +361,7 @@ class AutoReplyDaemon:
         msg_ids = [int(x) for x in (buf.get("ids") or []) if x]
         last_mid = msg_ids[-1] if msg_ids else None
         original_text = "\n".join(str(x) for x in (buf.get("raw_texts") or [])) or question
-        source_link = approval_mod.build_chat_link(chat_id, last_mid)
+        source_link = approval_mod.build_chat_link(chat_id, last_mid, username=str(buf.get("username") or ""))
         record = self.store.create_approval(
             chat_id=chat_id,
             chat_title=title,

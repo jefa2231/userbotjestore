@@ -165,17 +165,19 @@ class ApprovalServiceTests(unittest.TestCase):
                 "original_text": "Vda brp om", "msg_ids": "55", "source_link": ""}
         text = ap.format_approval_text(priv)
         self.assertIn("tg://openmessage?user_id=5959751892", text)
-        self.assertIn("Teks asli customer:", text)
+        self.assertIn("Teks asli pesan:", text)
+        self.assertNotIn("customer", text)
         self.assertIn("Vda brp om", text)
         self.assertIn("Link chat:", text)
-        self.assertEqual(ap.build_chat_link(5959751892, 55), "tg://openmessage?user_id=5959751892&message_id=55")
+        self.assertEqual(ap.build_chat_link(5959751892, 55), "tg://openmessage?user_id=5959751892")
         self.assertEqual(ap.build_chat_link(-1003876421426, 77), "https://t.me/c/3876421426/77")
+        self.assertEqual(ap.build_chat_link(-1003876421426, 77, username="@JeStoreProxy"), "https://t.me/JeStoreProxy/77")
         grp = {"id": "a2", "chat_id": -1003876421426, "chat_title": "JeStore Proxy Groups",
                "question": "web phishing brp", "draft": "40k", "language": "id", "confidence": 0.9,
                "reason": "x", "original_text": "web phishing brp", "msg_ids": "12,77", "source_link": ""}
         gtext = ap.format_approval_text(grp)
         self.assertIn("https://t.me/c/3876421426/77", gtext)
-        self.assertIn("Teks asli customer:\nweb phishing brp", gtext)
+        self.assertIn("Teks asli pesan:\nweb phishing brp", gtext)
 
     def test_send_request_has_inline_buttons_and_message_id(self):
         rec = self.store.create_approval(10, "Budi", "web berapa?", "40rb kak", "id", 0.4, "low")
