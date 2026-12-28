@@ -140,6 +140,14 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(got["id"], rec["id"])
         self.assertEqual(got["status"], "approved")
 
+    def test_reason_corrections_are_stored_chronologically(self):
+        self.store.add_reason_correction("a1", 10, "Budi", "id", "q1", "old1", "new1", 10.0)
+        self.store.add_reason_correction("a2", 20, "Sari", "id", "q2", "old2", "new2", 20.0)
+        rows = self.store.recent_reason_corrections(5)
+        self.assertEqual([r["corrected_reason"] for r in rows], ["new1", "new2"])
+        self.assertEqual(rows[0]["original_reason"], "old1")
+        self.assertEqual(rows[1]["chat_title"], "Sari")
+
 
 class ApprovalServiceTests(unittest.TestCase):
     def setUp(self):
@@ -197,7 +205,19 @@ class ApprovalServiceTests(unittest.TestCase):
         self.assertIn("ap:" + rec["id"], datas)
         self.assertIn("rj:" + rec["id"], datas)
         self.assertIn("ed:" + rec["id"], datas)
+        self.assertIn("er:" + rec["id"], datas)
+        self.assertTrue(any("Edit Alasan" in b["text"] for row in kb for b in row))
         self.assertEqual(self.store.get_approval(rec["id"])["tg_message_id"], 321)
+
+    def test_refresh_pending_keyboards_adds_edit_reason_button_to_old_card(self):
+        rec = self.store.create_approval(10, "Budi", "q", "d", "id", 0.4, "low")
+        self.store.update_approval(rec["id"], tg_message_id=321, tg_chat_id=-1)
+        n = asyncio.run(self.service.refresh_pending_keyboards())
+        self.assertEqual(n, 1)
+        method, payload = self.api.calls[-1]
+        self.assertEqual(method, "editMessageText")
+        datas = [b["callback_data"] for row in payload["reply_markup"]["inline_keyboard"] for b in row]
+        self.assertIn("er:" + rec["id"], datas)
 
     def _callback(self, data, user_id=cfg.OWNER_USER_ID):
         return {"update_id": 1, "callback_query": {"id": "cb1", "from": {"id": user_id}, "data": data}}
@@ -229,6 +249,34 @@ class ApprovalServiceTests(unittest.TestCase):
         self.assertEqual(self.store.get_approval(rec["id"])["status"], "sent")
         rows = self.store.recent_corrections(5)
         self.assertEqual(rows[-1]["corrected_text"], "tunggu owner cek dulu ya kak")
+
+    def test_edit_reason_button_reply_updates_reason_and_learns_without_sending(self):
+        rec = self.store.create_approval(10, "Budi", "web error", "coba restart", "id", 0.4, "low")
+        asyncio.run(self.service.send_request(rec["id"]))
+        asyncio.run(self.service.handle_update(self._callback("er:" + rec["id"])))
+        self.assertEqual(self.store.get_approval(rec["id"])["awaiting_reason"], 1)
+        reason_reply = {"update_id": 2, "message": {
+            "from": {"id": cfg.OWNER_USER_ID},
+            "text": "ini pelanggan minta ganti password, bukan masalah web",
+            "reply_to_message": {"message_id": 321},
+        }}
+        asyncio.run(self.service.handle_update(reason_reply))
+        self.assertEqual(self.sent, [])
+        got = self.store.get_approval(rec["id"])
+        self.assertEqual(got["status"], "pending")
+        self.assertEqual(got["reason"], "ini pelanggan minta ganti password, bukan masalah web")
+        self.assertEqual(got["awaiting_reason"], 0)
+        lessons = self.store.recent_reason_corrections(5)
+        self.assertEqual(len(lessons), 1)
+        self.assertEqual(lessons[0]["original_reason"], "low")
+        self.assertEqual(lessons[0]["corrected_reason"], "ini pelanggan minta ganti password, bukan masalah web")
+        method, payload = self.api.calls[-1]
+        self.assertEqual(method, "editMessageText")
+        self.assertIn("Alasan diperbarui owner", payload["text"])
+        # Setelah alasan dikoreksi, Approve tetap mengirim draft dan menutup approval.
+        asyncio.run(self.service.handle_update(self._callback("ap:" + rec["id"])))
+        self.assertEqual(self.sent, [(10, "coba restart")])
+        self.assertEqual(self.store.get_approval(rec["id"])["status"], "sent")
 
     def test_edit_reply_is_polished_by_rewriter_not_copied_raw(self):
         seen = []
@@ -441,6 +489,20 @@ class DaemonTests(unittest.TestCase):
         self.assertEqual(rec["original_text"], "ada diskon ga kak?")
         self.assertEqual(rec["msg_ids"], "1")
         self.assertEqual(rec["reply_to_msg_id"], 1)
+
+    def test_reason_corrections_are_injected_into_future_prompt(self):
+        self.store.add_reason_correction(
+            "old1", 555, "Budi", "id", "kok proxy ga bisa?",
+            "cuma masalah umum", "pelanggan minta ganti password akun, bukan masalah koneksi",
+            10.0,
+        )
+        async def scenario():
+            await self._send(FakeEvent(555, "password akun saya mau diganti", msg_id=1))
+            await asyncio.sleep(0.08)
+        asyncio.run(scenario())
+        self.assertIn("Koreksi alasan/penilaian owner sebelumnya", self.ai.prompts[0])
+        self.assertIn("minta ganti password akun", self.ai.prompts[0])
+        self.assertIn("cuma masalah umum", self.ai.prompts[0])
 
     def test_ai_error_with_faq_uses_fallback_without_approval(self):
         self.ai.error = RuntimeError("AI down")

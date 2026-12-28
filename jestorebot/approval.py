@@ -2,7 +2,8 @@
 
 Bot ini punya token sendiri sehingga getUpdates tidak bentrok dengan bridge
 @jestorereply_bot. Pesan approval dikirim ke grup "Reply Bot" dengan tombol
-inline: Approve / Reject / Edit. Edit dilakukan dengan reply ke pesan approval.
+inline: Approve / Reject / Edit Balasan / Edit Alasan. Edit dilakukan dengan
+reply ke pesan approval.
 """
 from __future__ import annotations
 
@@ -105,7 +106,8 @@ def _keyboard(approval_id: str) -> dict:
                 {"text": "❌ Reject", "callback_data": f"rj:{approval_id}"},
             ],
             [
-                {"text": "✏️ Edit", "callback_data": f"ed:{approval_id}"},
+                {"text": "✏️ Edit Balasan", "callback_data": f"ed:{approval_id}"},
+                {"text": "📝 Edit Alasan", "callback_data": f"er:{approval_id}"},
             ],
         ]
     }
@@ -139,7 +141,8 @@ def format_approval_text(approval: dict) -> str:
         f"Teks asli pesan:\n{question}\n\n"
         f"Draft balasan:\n{draft}\n\n"
         "✅ Approve = kirim draft  |  ❌ Reject = abaikan\n"
-        "✏️ Edit = reply pesan ini dengan balasan yang benar."
+        "✏️ Edit Balasan = reply pesan ini dengan balasan yang benar.\n"
+        "📝 Edit Alasan = reply pesan ini dengan alasan yang benar."
     )
 
 
@@ -210,6 +213,27 @@ class ApprovalService:
                 self.log(f"approval resend {row['id']} gagal: {exc}")
         return sent
 
+    async def refresh_pending_keyboards(self) -> int:
+        """Sinkronkan kartu pending lama dengan tombol terbaru (termasuk Edit Alasan)."""
+        refreshed = 0
+        for approval in self.store.list_approvals(status="pending"):
+            msg_id = approval.get("tg_message_id")
+            if not msg_id:
+                continue
+            payload = {
+                "chat_id": int(approval.get("tg_chat_id") or self.chat_id),
+                "message_id": int(msg_id),
+                "text": _shorten(format_approval_text(approval), 3900),
+                "reply_markup": _keyboard(str(approval["id"])),
+            }
+            try:
+                await asyncio.to_thread(self.api.call, "editMessageText", payload, 15.0)
+                refreshed += 1
+            except Exception as exc:
+                if "not modified" not in str(exc).lower():
+                    self.log(f"refresh approval card {approval.get('id')} gagal: {exc}")
+        return refreshed
+
     async def _answer_callback(self, callback_id: str, text: str, show_alert: bool = False) -> None:
         if not callback_id:
             return
@@ -243,7 +267,9 @@ class ApprovalService:
         now = time.time()
         final_text = str(final_text or "").strip()
         if not approved:
-            self.store.update_approval(approval_id, status="rejected", decided_at=now, awaiting_edit=0)
+            self.store.update_approval(
+                approval_id, status="rejected", decided_at=now, awaiting_edit=0, awaiting_reason=0
+            )
             updated = self.store.get_approval(approval_id)
             await self._edit_approval_message(updated, "❌ Ditolak — tidak dikirim.", remove_buttons=True)
             self.log(f"approval {approval_id} rejected")
@@ -263,7 +289,8 @@ class ApprovalService:
             except Exception as exc:
                 self.log(f"approval {approval_id} rewrite gagal, pakai teks owner: {type(exc).__name__}: {str(exc)[:120]}")
         self.store.update_approval(
-            approval_id, status="approved", final_text=outgoing, decided_at=now, awaiting_edit=0
+            approval_id, status="approved", final_text=outgoing, decided_at=now,
+            awaiting_edit=0, awaiting_reason=0,
         )
         updated = self.store.get_approval(approval_id)
         final_text = outgoing
@@ -277,7 +304,9 @@ class ApprovalService:
                 await res
         except Exception as exc:
             err = _shorten(str(exc), 200)
-            self.store.update_approval(approval_id, status="failed", error=err)
+            self.store.update_approval(
+                approval_id, status="failed", error=err, awaiting_edit=0, awaiting_reason=0
+            )
             updated = self.store.get_approval(approval_id)
             await self._edit_approval_message(updated, f"⚠️ Gagal kirim ke customer: {err}", remove_buttons=True)
             self.log(f"approval {approval_id} failed send: {err}")
@@ -326,9 +355,18 @@ class ApprovalService:
                 return True
             if action == "ed":
                 await self._answer_callback(cb_id, "Reply pesan ini dengan balasan yang benar.")
-                self.store.update_approval(approval_id, awaiting_edit=1)
+                self.store.update_approval(approval_id, awaiting_edit=1, awaiting_reason=0)
                 updated = self.store.get_approval(approval_id)
                 await self._edit_approval_message(updated, "✏️ Mode edit: reply pesan ini dengan balasan yang benar.", remove_buttons=True)
+                return True
+            if action == "er":
+                await self._answer_callback(cb_id, "Reply pesan ini dengan alasan yang benar.")
+                self.store.update_approval(approval_id, awaiting_reason=1, awaiting_edit=0)
+                updated = self.store.get_approval(approval_id)
+                await self._edit_approval_message(
+                    updated, "📝 Mode edit alasan: reply pesan ini dengan alasan yang benar.",
+                    remove_buttons=False,
+                )
                 return True
             await self._answer_callback(cb_id, "Aksi tidak dikenal.")
             return True
@@ -346,6 +384,29 @@ class ApprovalService:
             approval = self.store.get_approval_by_message(reply_mid)
             if not approval or approval.get("status") != "pending":
                 return False
+            if int(approval.get("awaiting_reason") or 0) == 1:
+                corrected = _shorten(text, 300)
+                original_reason = str(approval.get("reason") or "")
+                try:
+                    self.store.add_reason_correction(
+                        approval_id=str(approval["id"]),
+                        chat_id=int(approval.get("chat_id") or 0),
+                        chat_title=str(approval.get("chat_title") or ""),
+                        language=str(approval.get("language") or "id"),
+                        question=str(approval.get("question") or ""),
+                        original_reason=original_reason,
+                        corrected_reason=corrected,
+                    )
+                except Exception as exc:
+                    self.log(f"simpan koreksi alasan gagal: {type(exc).__name__}: {str(exc)[:120]}")
+                updated = self.store.update_approval(
+                    approval["id"], reason=corrected, awaiting_reason=0, awaiting_edit=0
+                )
+                await self._edit_approval_message(
+                    updated, "📝 Alasan diperbarui owner — belum dikirim.", remove_buttons=False
+                )
+                self.log(f"approval {approval['id']} reason corrected via reply")
+                return True
             decision = parse_decision_text(text, str(approval.get("draft") or ""))
             if decision["status"] == "rejected":
                 self.log(f"approval {approval['id']} rejected via reply")
@@ -360,6 +421,10 @@ class ApprovalService:
         return False
 
     async def poll_forever(self, stop_event: asyncio.Event, offset: int | None = None) -> None:
+        try:
+            await self.refresh_pending_keyboards()
+        except Exception as exc:
+            self.log(f"refresh pending keyboards error: {type(exc).__name__}")
         while not stop_event.is_set():
             try:
                 updates = await asyncio.to_thread(

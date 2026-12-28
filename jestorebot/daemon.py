@@ -367,6 +367,7 @@ class AutoReplyDaemon:
         context = await self._recent_context(chat_id)
         memory = self._read_memory()
         corrections = self.store.recent_corrections(20)
+        reason_corrections = self.store.recent_reason_corrections(12)
         reseller_examples = self.store.similar_reseller_examples(question, limit=8) if reseller_chat else None
         audience = "reseller" if reseller_chat else ("group" if chat_id < 0 else "retail")
         owner_examples = self.store.similar_owner_examples(audience, question, limit=6, chat_id=chat_id) if not reseller_chat else None
@@ -375,6 +376,7 @@ class AutoReplyDaemon:
         system = engine.build_system_prompt(lang, memory, catalog=catalog)
         user = engine.build_user_prompt(
             question, lang=lang, context_lines=context, chat_title=title, corrections=corrections,
+            reason_corrections=reason_corrections,
             reseller_examples=reseller_examples, owner_examples=owner_examples,
         )
         if reseller_chat:

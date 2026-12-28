@@ -14,6 +14,7 @@ _APPROVAL_FIELDS = {
     "confidence", "reason", "status", "tg_message_id", "tg_chat_id",
     "awaiting_edit", "created_at", "decided_at", "sent_at", "error",
     "source_link", "original_text", "msg_ids", "reply_to_msg_id",
+    "awaiting_reason",
 }
 
 
@@ -65,6 +66,7 @@ class StateStore:
                         tg_message_id INTEGER,
                         tg_chat_id INTEGER,
                         awaiting_edit INTEGER NOT NULL DEFAULT 0,
+                        awaiting_reason INTEGER NOT NULL DEFAULT 0,
                         created_at REAL NOT NULL,
                         decided_at REAL,
                         sent_at REAL,
@@ -78,6 +80,17 @@ class StateStore:
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         question TEXT NOT NULL DEFAULT '',
                         corrected_text TEXT NOT NULL DEFAULT '',
+                        created_at REAL NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS reason_corrections (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        approval_id TEXT NOT NULL DEFAULT '',
+                        chat_id INTEGER NOT NULL DEFAULT 0,
+                        chat_title TEXT NOT NULL DEFAULT '',
+                        language TEXT NOT NULL DEFAULT 'id',
+                        question TEXT NOT NULL DEFAULT '',
+                        original_reason TEXT NOT NULL DEFAULT '',
+                        corrected_reason TEXT NOT NULL DEFAULT '',
                         created_at REAL NOT NULL
                     );
                     CREATE TABLE IF NOT EXISTS reseller_examples (
@@ -110,6 +123,7 @@ class StateStore:
                     ("original_text", "TEXT NOT NULL DEFAULT ''"),
                     ("msg_ids", "TEXT NOT NULL DEFAULT ''"),
                     ("reply_to_msg_id", "INTEGER"),
+                    ("awaiting_reason", "INTEGER NOT NULL DEFAULT 0"),
                 ):
                     if col not in cols:
                         conn.execute(f"ALTER TABLE approvals ADD COLUMN {col} {ddl}")
@@ -458,6 +472,53 @@ class StateStore:
                 )
                 conn.commit()
                 return int(cur.lastrowid)
+            finally:
+                conn.close()
+
+    def add_reason_correction(
+        self,
+        approval_id: str,
+        chat_id: int,
+        chat_title: str,
+        language: str,
+        question: str,
+        original_reason: str,
+        corrected_reason: str,
+        now: float | None = None,
+    ) -> int:
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    "INSERT INTO reason_corrections(approval_id, chat_id, chat_title, language, question, "
+                    "original_reason, corrected_reason, created_at) VALUES(?,?,?,?,?,?,?,?)",
+                    (
+                        str(approval_id or "")[:80],
+                        int(chat_id or 0),
+                        str(chat_title or "")[:200],
+                        str(language or "id")[:16],
+                        str(question or "")[:1200],
+                        str(original_reason or "")[:300],
+                        str(corrected_reason or "")[:300],
+                        _now(now),
+                    ),
+                )
+                conn.commit()
+                return int(cur.lastrowid)
+            finally:
+                conn.close()
+
+    def recent_reason_corrections(self, limit: int = 20) -> list[dict]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT approval_id, chat_id, chat_title, language, question, original_reason, "
+                    "corrected_reason, created_at FROM reason_corrections "
+                    "ORDER BY created_at DESC, id DESC LIMIT ?",
+                    (max(1, int(limit)),),
+                ).fetchall()
+                return [dict(r) for r in reversed(rows)]
             finally:
                 conn.close()
 

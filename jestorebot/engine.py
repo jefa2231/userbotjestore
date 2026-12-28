@@ -136,6 +136,7 @@ def build_user_prompt(
     context_lines: list[str] | None = None,
     chat_title: str = "",
     corrections: list[dict] | None = None,
+    reason_corrections: list[dict] | None = None,
     reseller_examples: list[dict] | None = None,
     owner_examples: list[dict] | None = None,
 ) -> str:
@@ -154,6 +155,22 @@ def build_user_prompt(
                 rows.append(f"- Q: {q} -> A: {a}")
         if rows:
             parts.append("Koreksi owner sebelumnya (ikuti gaya/keputusan ini):\n" + "\n".join(rows))
+    if reason_corrections:
+        rows = []
+        for item in reason_corrections[-12:]:
+            q = str(item.get("question", ""))[:200].replace("\n", " ")
+            old_reason = str(item.get("original_reason", ""))[:160].replace("\n", " ")
+            new_reason = str(item.get("corrected_reason", ""))[:240].replace("\n", " ")
+            if new_reason:
+                row = f"- Pesan: {q} -> Alasan yang benar: {new_reason}"
+                if old_reason:
+                    row += f" (alasan lama kurang tepat: {old_reason})"
+                rows.append(row)
+        if rows:
+            parts.append(
+                "Koreksi alasan/penilaian owner sebelumnya (WAJIB dipakai untuk menilai pesan baru; "
+                "jangan ulangi alasan lama yang sudah dikoreksi):\n" + "\n".join(rows)
+            )
     if reseller_examples:
         rows = []
         for item in reseller_examples[-8:]:
