@@ -33,13 +33,14 @@ class StateStore:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=30)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA busy_timeout=30000")
         return conn
 
     def _init_db(self) -> None:
         with self._lock:
             conn = self._connect()
             try:
+                conn.execute("PRAGMA journal_mode=WAL")
                 conn.executescript(
                     """
                     CREATE TABLE IF NOT EXISTS chat_pauses (
@@ -125,6 +126,11 @@ class StateStore:
                         UNIQUE(chat_id, message_id, text)
                     );
                     CREATE INDEX IF NOT EXISTS idx_auto_replies_chat_time ON auto_replies(chat_id, sent_at);
+                    CREATE TABLE IF NOT EXISTS import_marks (
+                        chat_id INTEGER PRIMARY KEY,
+                        last_date INTEGER NOT NULL DEFAULT 0,
+                        updated_at REAL NOT NULL DEFAULT 0
+                    );
                     """
                 )
                 cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(approvals)").fetchall()}
@@ -465,20 +471,48 @@ class StateStore:
                 conn.close()
 
     def import_history_examples(self, history_db_path, allowed_chat_ids, reseller_ids=frozenset(), max_pairs_per_chat: int = 5000) -> int:
-        """Impor pasangan pesan masuk -> balasan manual owner dari history.sqlite3 (streaming)."""
+        """Impor pasangan masuk -> balasan manual owner dari history.sqlite3.
+
+        Inkremental per chat lewat import_marks supaya arsip 1.5M baris tidak
+        dipindai ulang tiap startup/hourly learn dan tidak mengunci state DB.
+        """
         import sqlite3 as _sqlite3
         from pathlib import Path as _Path
         if not _Path(history_db_path).exists():
             return 0
         allowed = {int(x) for x in allowed_chat_ids}
         reseller = {int(x) for x in reseller_ids}
-        src = _sqlite3.connect(str(history_db_path), timeout=15)
+        src = _sqlite3.connect(str(history_db_path), timeout=30)
         dst = self._connect()
         added = 0
         try:
-            current_chat = None
-            pending: list[str] = []
-            chat_pairs: list[tuple[str, str, float]] = []
+            marks = {
+                int(r["chat_id"]): int(r["last_date"] or 0)
+                for r in dst.execute("SELECT chat_id, last_date FROM import_marks").fetchall()
+            }
+            total_examples = int(dst.execute("SELECT COUNT(*) FROM owner_examples").fetchone()[0])
+            fresh = not marks and total_examples == 0
+            if not marks and not fresh:
+                # DB lama sudah pernah impor penuh: mulai dari posisi terakhir
+                # history tanpa memindai ulang seluruh arsip.
+                try:
+                    rows = src.execute(
+                        "SELECT chat_id, MAX(date) FROM messages GROUP BY chat_id"
+                    ).fetchall()
+                except Exception:
+                    rows = []
+                for cid, max_date in rows:
+                    cid = int(cid or 0)
+                    if cid not in allowed:
+                        continue
+                    md = int(max_date or 0)
+                    marks[cid] = md
+                    dst.execute(
+                        "INSERT OR REPLACE INTO import_marks(chat_id, last_date, updated_at) VALUES(?,?,?)",
+                        (cid, md, _now(None)),
+                    )
+                dst.commit()
+
             auto_by_id: set[tuple[int, int]] = set()
             auto_by_text: list[tuple[int, str, float]] = []
             for ar in dst.execute("SELECT chat_id, message_id, text, sent_at FROM auto_replies").fetchall():
@@ -488,56 +522,77 @@ class StateStore:
                     auto_by_id.add((acid, amid))
                 auto_by_text.append((acid, " ".join(str(ar["text"] or "").split()).lower(), float(ar["sent_at"] or 0)))
 
-            def flush_chat():
-                nonlocal added, chat_pairs
-                if not chat_pairs:
-                    return
-                for q, a, ts in chat_pairs[-int(max_pairs_per_chat):]:
-                    aud = "reseller" if int(current_chat) in reseller else ("group" if int(current_chat) < 0 else "retail")
-                    cur = dst.execute(
-                        "INSERT OR IGNORE INTO owner_examples(chat_id, audience, question, answer, created_at) VALUES(?,?,?,?,?)",
-                        (int(current_chat), aud, q[:1200], a[:1200], ts or _now(None)),
-                    )
-                    added += cur.rowcount
-                chat_pairs = []
+            if fresh:
+                try:
+                    chat_rows = [int(r[0]) for r in src.execute("SELECT DISTINCT chat_id FROM messages").fetchall()]
+                except Exception:
+                    chat_rows = sorted(allowed)
+                target_ids = [cid for cid in chat_rows if cid in allowed]
+            else:
+                target_ids = sorted(allowed)
 
-            cur_rows = src.execute(
-                "SELECT chat_id, message_id, date, is_outgoing, text FROM messages WHERE text != '' ORDER BY chat_id, date, message_id"
-            )
-            for chat_id, _mid, date, is_out, text in cur_rows:
-                cid = int(chat_id)
-                if cid not in allowed:
-                    continue
-                if cid != current_chat:
-                    flush_chat()
-                    current_chat = cid
-                    pending = []
-                txt = str(text or "").strip()
-                if not txt:
-                    continue
-                if int(is_out or 0) == 1:
-                    mid = int(_mid or 0)
-                    ts = float(date or 0)
-                    norm_txt = " ".join(txt.split()).lower()
-                    is_auto = (cid, mid) in auto_by_id if mid > 0 else False
-                    if not is_auto:
-                        is_auto = any(
-                            acid == cid and atext == norm_txt and abs(ts - ats) <= 20.0
-                            for acid, atext, ats in auto_by_text
-                        )
-                    if is_auto:
-                        continue
-                    if pending:
-                        question = "\n".join(pending[-3:]).strip()
-                        if question and len(txt) >= 2 and engine.is_informative_example(txt):
-                            chat_pairs.append((question, txt, ts))
-                        pending = []
+            for cid in target_ids:
+                old_mark = int(marks.get(int(cid), 0) or 0)
+                if fresh:
+                    cur_rows = src.execute(
+                        "SELECT message_id, date, is_outgoing, text FROM messages "
+                        "WHERE chat_id=? AND text != '' ORDER BY date, message_id",
+                        (int(cid),),
+                    )
                 else:
-                    pending.append(txt)
-                    if len(pending) > 5:
-                        del pending[:-5]
-            flush_chat()
-            dst.commit()
+                    since = max(0, old_mark - 3600)
+                    cur_rows = src.execute(
+                        "SELECT message_id, date, is_outgoing, text FROM messages "
+                        "WHERE chat_id=? AND date >= ? AND text != '' ORDER BY date, message_id",
+                        (int(cid), since),
+                    )
+                pending: list[str] = []
+                pairs: list[tuple[str, str, float]] = []
+                max_date = old_mark
+                for _mid, date, is_out, text in cur_rows:
+                    try:
+                        ts = float(date or 0)
+                    except (TypeError, ValueError):
+                        ts = 0.0
+                    if int(ts) > max_date:
+                        max_date = int(ts)
+                    txt = str(text or "").strip()
+                    if not txt:
+                        continue
+                    if int(is_out or 0) == 1:
+                        mid = int(_mid or 0)
+                        norm_txt = " ".join(txt.split()).lower()
+                        is_auto = (cid, mid) in auto_by_id if mid > 0 else False
+                        if not is_auto:
+                            is_auto = any(
+                                acid == cid and atext == norm_txt and abs(ts - ats) <= 20.0
+                                for acid, atext, ats in auto_by_text
+                            )
+                        if is_auto:
+                            continue
+                        if pending:
+                            question = "\n".join(pending[-3:]).strip()
+                            if question and len(txt) >= 2 and engine.is_informative_example(txt):
+                                pairs.append((question, txt, ts))
+                            pending = []
+                    else:
+                        pending.append(txt)
+                        if len(pending) > 5:
+                            del pending[:-5]
+                if pairs or max_date != old_mark:
+                    aud = "reseller" if int(cid) in reseller else ("group" if int(cid) < 0 else "retail")
+                    with self._lock:
+                        for q, a, ts in pairs[-int(max_pairs_per_chat):]:
+                            cur = dst.execute(
+                                "INSERT OR IGNORE INTO owner_examples(chat_id, audience, question, answer, created_at) VALUES(?,?,?,?,?)",
+                                (int(cid), aud, q[:1200], a[:1200], ts or _now(None)),
+                            )
+                            added += cur.rowcount
+                        dst.execute(
+                            "INSERT OR REPLACE INTO import_marks(chat_id, last_date, updated_at) VALUES(?,?,?)",
+                            (int(cid), max_date, _now(None)),
+                        )
+                        dst.commit()
         finally:
             try:
                 dst.close()

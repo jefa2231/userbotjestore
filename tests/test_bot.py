@@ -796,6 +796,32 @@ class DaemonTests(unittest.TestCase):
         self.assertTrue(any(e["audience"] == "group" and "40rb" in e["answer"] for e in self.store.owner_examples()))
         self.assertTrue(any(e["audience"] == "reseller" and "nanti aku cek" in e["answer"] for e in self.store.owner_examples()))
 
+    def test_import_history_examples_incremental_only_new_messages(self):
+        import sqlite3 as sq
+        h = self.dir / "history.sqlite3"
+        c = sq.connect(str(h))
+        c.execute("CREATE TABLE messages (chat_id INTEGER, message_id INTEGER, date INTEGER, is_outgoing INTEGER, text TEXT)")
+        c.executemany("INSERT INTO messages VALUES (?,?,?,?,?)", [
+            (555, 1, 10, 0, "harga proxy 1 hari?"),
+            (555, 2, 20, 1, "30rb ya kak"),
+        ])
+        c.commit()
+        first = self.store.import_history_examples(h, {555}, set())
+        self.assertEqual(first, 1)
+        c.executemany("INSERT INTO messages VALUES (?,?,?,?,?)", [
+            (555, 3, 200, 0, "harga proxy 1 bulan?"),
+            (555, 4, 210, 1, "300rb ya kak"),
+        ])
+        c.commit(); c.close()
+        second = self.store.import_history_examples(h, {555}, set())
+        self.assertEqual(second, 1)
+        self.assertEqual(self.store.owner_example_count(), 2)
+        chk = sq.connect(str(self.dir / "state.sqlite3"))
+        try:
+            self.assertEqual(chk.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
+        finally:
+            chk.close()
+
     def test_similar_owner_examples_prefers_same_chat(self):
         self.store.add_owner_example(111, "harga proxy 1 bulan berapa ya kak", "300rb ya kak", "retail", 10.0)
         self.store.add_owner_example(222, "harga proxy 1 bulan berapa ya kak", "300rb ya kak", "retail", 20.0)
