@@ -513,6 +513,52 @@ class DaemonTests(unittest.TestCase):
         examples = self.store.reseller_examples()
         self.assertTrue(any("setor" in ex["question"] and "besok aku cek" in ex["answer"] for ex in examples))
 
+    def test_owner_manual_reply_is_learned_and_triggers_cooldown(self):
+        async def scenario():
+            await self._send(FakeEvent(555, "kak web phishing 1 minggu berapa?", msg_id=1))
+            await asyncio.sleep(0.08)
+            # owner balas manual (beda dari balasan bot) -> simpan contoh + cooldown
+            await self._send(FakeEvent(555, "40rb aja kak, mau langsung order?", out=True, msg_id=2))
+            examples = self.store.owner_examples()
+            self.assertTrue(any("1 minggu" in e["question"] and "40rb aja" in e["answer"] for e in examples))
+            self.assertTrue(self.store.owner_cooldown_active(555))
+            before = len(self.client.sent)
+            await self._send(FakeEvent(555, "oke siap", msg_id=3))
+            await asyncio.sleep(0.08)
+            self.assertEqual(len(self.client.sent), before)
+        asyncio.run(scenario())
+
+    def test_catalog_can_be_edited_via_products_json(self):
+        from jestorebot import catalog as cat
+        cat.ensure_catalog(self.dir)
+        data = cat.load_catalog(self.dir)
+        data["products"]["proxy"]["prices"][0]["price"] = 35000
+        (self.dir / "products.json").write_text(json.dumps(data), encoding="utf-8")
+        loaded = cat.load_catalog(self.dir)
+        self.assertEqual(loaded["products"]["proxy"]["prices"][0]["price"], 35000)
+        self.assertIn("35.000 IDR", cat.facts_block(loaded))
+
+    def test_import_history_examples_pairs_incoming_with_owner_reply(self):
+        import sqlite3 as sq
+        h = self.dir / "history.sqlite3"
+        c = sq.connect(str(h))
+        c.execute("CREATE TABLE messages (chat_id INTEGER, message_id INTEGER, date INTEGER, is_outgoing INTEGER, text TEXT)")
+        rows = [
+            (555, 1, 10, 0, "harga proxy 1 hari?"),
+            (555, 2, 20, 1, "30rb ya kak"),
+            (-1003876421426, 3, 30, 0, "web phishing brp"),
+            (-1003876421426, 4, 40, 1, "40rb minggu / 80rb bulan"),
+            (8036128342, 5, 50, 0, "mau setor 100k"),
+            (8036128342, 6, 60, 1, "sip nanti aku cek"),
+        ]
+        c.executemany("INSERT INTO messages VALUES (?,?,?,?,?)", rows)
+        c.commit(); c.close()
+        added = self.store.import_history_examples(h, {555, -1003876421426, 8036128342}, {8036128342})
+        self.assertEqual(added, 3)
+        self.assertTrue(any(e["audience"] == "retail" and "30rb" in e["answer"] for e in self.store.owner_examples()))
+        self.assertTrue(any(e["audience"] == "group" and "40rb" in e["answer"] for e in self.store.owner_examples()))
+        self.assertTrue(any(e["audience"] == "reseller" and "nanti aku cek" in e["answer"] for e in self.store.owner_examples()))
+
     def test_approval_send_callback_sends_as_userbot(self):
         async def scenario():
             await self.daemon._send_to_chat(555, "halo kak")

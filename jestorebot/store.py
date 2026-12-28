@@ -88,6 +88,20 @@ class StateStore:
                         created_at REAL NOT NULL,
                         UNIQUE(chat_id, question, answer)
                     );
+                    CREATE TABLE IF NOT EXISTS owner_examples (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        chat_id INTEGER NOT NULL,
+                        audience TEXT NOT NULL DEFAULT 'retail',
+                        question TEXT NOT NULL DEFAULT '',
+                        answer TEXT NOT NULL DEFAULT '',
+                        created_at REAL NOT NULL,
+                        UNIQUE(chat_id, question, answer)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_owner_examples_aud ON owner_examples(audience);
+                    CREATE TABLE IF NOT EXISTS owner_activity (
+                        chat_id INTEGER PRIMARY KEY,
+                        last_owner_at REAL NOT NULL
+                    );
                     """
                 )
                 cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(approvals)").fetchall()}
@@ -265,6 +279,168 @@ class StateStore:
                 return [dict(r) for r in rows]
             finally:
                 conn.close()
+
+    # --- owner examples (belajar semua balasan manual owner) -------------
+    @staticmethod
+    def audience_for(chat_id: int, reseller_ids: set[int] | frozenset[int] = frozenset()) -> str:
+        if int(chat_id) in {int(x) for x in reseller_ids}:
+            return "reseller"
+        return "group" if int(chat_id) < 0 else "retail"
+
+    def add_owner_example(self, chat_id: int, question: str, answer: str, audience: str = "retail", now: float | None = None) -> bool:
+        q = str(question or "").strip()[:1200]
+        a = str(answer or "").strip()[:1200]
+        if not q or not a:
+            return False
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO owner_examples(chat_id, audience, question, answer, created_at) VALUES(?,?,?,?,?)",
+                    (int(chat_id), str(audience or "retail"), q, a, _now(now)),
+                )
+                conn.commit()
+                return cur.rowcount > 0
+            finally:
+                conn.close()
+
+    def owner_examples(self, limit: int = 2000) -> list[dict]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT chat_id, audience, question, answer, created_at FROM owner_examples ORDER BY created_at DESC LIMIT ?",
+                    (max(1, int(limit)),),
+                ).fetchall()
+                return [dict(r) for r in reversed(rows)]
+            finally:
+                conn.close()
+
+    def owner_example_count(self) -> int:
+        with self._lock:
+            conn = self._connect()
+            try:
+                return int(conn.execute("SELECT COUNT(*) FROM owner_examples").fetchone()[0])
+            finally:
+                conn.close()
+
+    def similar_owner_examples(self, audience: str, query: str, limit: int = 6) -> list[dict]:
+        import difflib
+        q = " ".join(str(query or "").lower().split())
+        if not q:
+            return []
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT audience, question, answer FROM owner_examples WHERE audience=? ORDER BY id DESC LIMIT 1500",
+                    (str(audience or "retail"),),
+                ).fetchall()
+            finally:
+                conn.close()
+        scored = []
+        q_words = set(q.split())
+        for row in rows:
+            candidate = " ".join(str(row["question"] or "").lower().split())
+            if not candidate:
+                continue
+            ratio = difflib.SequenceMatcher(None, q, candidate).ratio()
+            c_words = set(candidate.split())
+            if q_words and c_words:
+                ratio = max(ratio, len(q_words & c_words) / max(1, len(q_words | c_words)))
+            if ratio >= 0.34:
+                scored.append((ratio, dict(row)))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return [r for _, r in scored[: max(1, int(limit))]]
+
+    # --- owner cooldown after manual reply --------------------------------
+    def mark_owner_reply(self, chat_id: int, now: float | None = None) -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "INSERT INTO owner_activity(chat_id, last_owner_at) VALUES(?,?) "
+                    "ON CONFLICT(chat_id) DO UPDATE SET last_owner_at=excluded.last_owner_at",
+                    (int(chat_id), _now(now)),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def owner_cooldown_active(self, chat_id: int, now: float | None = None, timeout: float = 600.0) -> bool:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute("SELECT last_owner_at FROM owner_activity WHERE chat_id=?", (int(chat_id),)).fetchone()
+                if not row:
+                    return False
+                elapsed = _now(now) - float(row["last_owner_at"])
+                return 0 <= elapsed < float(timeout)
+            finally:
+                conn.close()
+
+    def import_history_examples(self, history_db_path, allowed_chat_ids, reseller_ids=frozenset(), max_pairs_per_chat: int = 400) -> int:
+        """Impor pasangan pesan masuk -> balasan manual owner dari history.sqlite3."""
+        import sqlite3 as _sqlite3
+        from pathlib import Path as _Path
+        if not _Path(history_db_path).exists():
+            return 0
+        allowed = {int(x) for x in allowed_chat_ids}
+        reseller = {int(x) for x in reseller_ids}
+        src = _sqlite3.connect(str(history_db_path), timeout=15)
+        try:
+            rows = src.execute(
+                "SELECT chat_id, message_id, date, is_outgoing, text FROM messages WHERE text != '' ORDER BY chat_id, date, message_id"
+            ).fetchall()
+        finally:
+            src.close()
+        pairs: list[tuple[int, str, str, float]] = []
+        current_chat = None
+        pending: list[str] = []
+        chat_pairs: list[tuple[int, str, str, float]] = []
+        def flush_chat():
+            nonlocal chat_pairs
+            if chat_pairs:
+                pairs.extend(chat_pairs[-int(max_pairs_per_chat):])
+            chat_pairs = []
+        for chat_id, _mid, date, is_out, text in rows:
+            cid = int(chat_id)
+            if cid not in allowed:
+                continue
+            if cid != current_chat:
+                flush_chat()
+                current_chat = cid
+                pending = []
+            txt = str(text or "").strip()
+            if not txt:
+                continue
+            if int(is_out or 0) == 1:
+                if pending:
+                    question = "\n".join(pending[-3:]).strip()
+                    if question and len(txt) >= 2:
+                        aud = "reseller" if cid in reseller else ("group" if cid < 0 else "retail")
+                        chat_pairs.append((cid, question, txt, float(date or 0)))
+                    pending = []
+            else:
+                pending.append(txt)
+                if len(pending) > 5:
+                    del pending[:-5]
+        flush_chat()
+        added = 0
+        with self._lock:
+            conn = self._connect()
+            try:
+                for cid, q, a, ts in pairs:
+                    aud = "reseller" if cid in reseller else ("group" if cid < 0 else "retail")
+                    cur = conn.execute(
+                        "INSERT OR IGNORE INTO owner_examples(chat_id, audience, question, answer, created_at) VALUES(?,?,?,?,?)",
+                        (cid, aud, q[:1200], a[:1200], ts or _now(None)),
+                    )
+                    added += cur.rowcount
+                conn.commit()
+            finally:
+                conn.close()
+        return added
 
     # --- corrections ----------------------------------------------------
     def add_correction(self, question: str, corrected_text: str, now: float | None = None) -> int:

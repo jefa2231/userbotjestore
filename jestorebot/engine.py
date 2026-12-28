@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 
+from . import catalog as catalog_mod
 from . import faq
 
 LANG_NAMES = {"id": "Bahasa Indonesia", "en": "English", "zh": "Chinese (Mandarin)"}
@@ -87,7 +88,7 @@ def clean_reply(text: str, max_chars: int = 900) -> str:
     return raw.strip()
 
 
-def build_system_prompt(lang: str = "id", memory_text: str = "") -> str:
+def build_system_prompt(lang: str = "id", memory_text: str = "", catalog: dict | None = None) -> str:
     lang_name = LANG_NAMES.get(lang, LANG_NAMES["id"])
     memory_trim = (memory_text or "").strip()
     if len(memory_trim) > 3000:
@@ -99,7 +100,7 @@ def build_system_prompt(lang: str = "id", memory_text: str = "") -> str:
         "tanpa tanda tangan, tanpa emoji berlebihan. Jangan pernah mengaku sebagai AI, bot, atau asisten. "
         "Jangan mengarang harga, kebijakan, link, nomor rekening, atau janji waktu.\n\n"
         "=== FAKTA BISNIS TERKINI (WAJIB, PALING TINGGI) ===\n"
-        f"{faq.facts_block()}\n"
+        f"{catalog_mod.facts_block(catalog)}\n"
         "Harga di atas MENGGANTIKAN semua harga lama yang mungkin muncul di memori contoh (mis. 120k/300k). "
         "Kalau pelanggan tanya di luar fakta ini atau kasusnya rumit (refund, komplain keras, minta hal aneh, "
         "tidak yakin), set confidence rendah (di bawah 0.72) dan biarkan owner yang putuskan.\n\n"
@@ -136,6 +137,7 @@ def build_user_prompt(
     chat_title: str = "",
     corrections: list[dict] | None = None,
     reseller_examples: list[dict] | None = None,
+    owner_examples: list[dict] | None = None,
 ) -> str:
     parts: list[str] = []
     if chat_title:
@@ -162,6 +164,18 @@ def build_user_prompt(
         if rows:
             parts.append(
                 "Contoh balasan owner sebelumnya ke reseller ini (WAJIB ditiru pola/keputusannya kalau pesannya mirip):\n"
+                + "\n".join(rows)
+            )
+    if owner_examples:
+        rows = []
+        for item in owner_examples[-8:]:
+            q = str(item.get("question", ""))[:220].replace("\n", " ")
+            a = str(item.get("answer", ""))[:320].replace("\n", " ")
+            if q and a:
+                rows.append(f"- Pesan: {q} -> Balasan owner: {a}")
+        if rows:
+            parts.append(
+                "Contoh balasan manual owner sebelumnya untuk chat sejenis (WAJIB ditiru pola/keputusan/gayanya kalau pesannya mirip):\n"
                 + "\n".join(rows)
             )
     parts.append(f"Bahasa pelanggan: {lang}\nPesan pelanggan terbaru:\n{question}\n\nBalas dengan JSON saja.")

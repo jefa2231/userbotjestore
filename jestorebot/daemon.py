@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 
 from . import approval as approval_mod
+from . import catalog as catalog_mod
 from . import config as cfgmod
 from . import engine, faq
 from .ai import OpenCodeAI
@@ -109,6 +110,10 @@ class AutoReplyDaemon:
             await self._harvest_reseller_examples()
         except Exception as exc:
             self.log(f"harvest reseller awal gagal: {type(exc).__name__}: {str(exc)[:120]}")
+        try:
+            await self._import_history_examples()
+        except Exception as exc:
+            self.log(f"import owner examples gagal: {type(exc).__name__}: {str(exc)[:120]}")
         self.log(
             f"daemon siap: data={self.data_dir} approval={'on' if self.approval_service else 'off'} "
             f"grup={sorted(cfgmod.ALLOWED_GROUP_IDS)}"
@@ -277,15 +282,19 @@ class AutoReplyDaemon:
             self._buffers[chat_id] = buf
         buf["texts"].append(text)
         buf["raw_texts"].append(str(raw or ""))
-        if engine.is_reseller(chat_id, username=str(buf.get("username") or ""), title=str(buf.get("title") or "")):
-            pending = self._last_incoming.setdefault(chat_id, [])
-            pending.append(text)
-            if len(pending) > 10:
-                del pending[:-10]
-        if msg_id:
-            buf["ids"].append(msg_id)
         buf["title"] = title or buf["title"]
         buf["username"] = str(getattr(chat, "username", "") or "")
+        pending = self._last_incoming.setdefault(chat_id, [])
+        pending.append(text)
+        if len(pending) > 10:
+            del pending[:-10]
+        if msg_id:
+            buf["ids"].append(msg_id)
+        # Kalau owner baru saja balas manual di chat ini, bot jangan ikut nimbrung dulu.
+        if self.store.owner_cooldown_active(chat_id, now, getattr(cfgmod, "OWNER_COOLDOWN_SEC", 600.0)):
+            self._buffers.pop(chat_id, None)
+            self.log(f"owner baru balas manual chat={chat_id}; bot cooldown, pesan disimpan untuk belajar")
+            return
         old_task = buf.get("task")
         if old_task and not old_task.done():
             old_task.cancel()
@@ -308,17 +317,24 @@ class AutoReplyDaemon:
             return
         # Aktivitas keluar juga memperpanjang jeda.
         self.store.touch_chat(chat_id, now)
-        # Belajar balasan manual owner di chat reseller (bukan balasan otomatis bot).
-        if engine.is_reseller(chat_id) and is_private:
-            auto = self._auto_sent.get(chat_id)
-            is_auto = bool(auto and auto[0] == text.strip() and now - auto[1] < 180)
-            if is_auto:
-                return
-            pending = self._last_incoming.pop(chat_id, [])
-            question = "\n".join(pending).strip()
-            if question and text.strip() and not engine.is_disapprove_command(text):
-                if self.store.add_reseller_example(chat_id, question, text.strip(), now):
-                    self.log(f"contoh balasan reseller disimpan chat={chat_id}")
+        auto = self._auto_sent.get(chat_id)
+        is_auto = bool(auto and auto[0] == text.strip() and now - auto[1] < 180)
+        if is_auto:
+            return
+        if not text.strip() or engine.is_disapprove_command(text) or not self._is_target_chat(chat_id, is_private):
+            return
+        # Balasan manual owner: kasih cooldown biar bot nggak langsung nimbrung.
+        self.store.mark_owner_reply(chat_id, now)
+        pending = self._last_incoming.pop(chat_id, [])
+        question = "\n".join(pending).strip()
+        if not question:
+            return
+        reseller_chat = engine.is_reseller(chat_id)
+        audience = "reseller" if reseller_chat else ("group" if chat_id < 0 else "retail")
+        if self.store.add_owner_example(chat_id, question, text.strip(), audience, now):
+            self.log(f"contoh balasan owner disimpan chat={chat_id} audience={audience}")
+        if reseller_chat:
+            self.store.add_reseller_example(chat_id, question, text.strip(), now)
 
     async def _debounced_flush(self, chat_id: int) -> None:
         try:
@@ -352,10 +368,14 @@ class AutoReplyDaemon:
         memory = self._read_memory()
         corrections = self.store.recent_corrections(20)
         reseller_examples = self.store.similar_reseller_examples(question, limit=8) if reseller_chat else None
-        system = engine.build_system_prompt(lang, memory)
+        audience = "reseller" if reseller_chat else ("group" if chat_id < 0 else "retail")
+        owner_examples = self.store.similar_owner_examples(audience, question, limit=6) if not reseller_chat else None
+        catalog_mod.ensure_catalog(self.data_dir)
+        catalog = catalog_mod.load_catalog(self.data_dir)
+        system = engine.build_system_prompt(lang, memory, catalog=catalog)
         user = engine.build_user_prompt(
             question, lang=lang, context_lines=context, chat_title=title, corrections=corrections,
-            reseller_examples=reseller_examples,
+            reseller_examples=reseller_examples, owner_examples=owner_examples,
         )
         if reseller_chat:
             user = (
@@ -509,6 +529,31 @@ class AutoReplyDaemon:
             f"pairs={counts.get('qa_pairs', 0)} chats={counts.get('chats', 0)}"
         )
         return {"stats": stats, "profile": profile, "reseller_examples": harvested}
+
+    async def _import_history_examples(self) -> int:
+        """Impor contoh balasan manual owner dari history.sqlite3 (semua chat yang diizinkan)."""
+        history_db = self.data_dir / "history.sqlite3"
+        if not history_db.exists():
+            return 0
+        allowed: set[int] = set(cfgmod.ALLOWED_GROUP_IDS) | set(cfgmod.RESELLER_CHAT_IDS)
+        try:
+            import sqlite3 as _sq
+            src = _sq.connect(str(history_db), timeout=10)
+            try:
+                for (cid,) in src.execute("SELECT DISTINCT chat_id FROM chats").fetchall():
+                    cid = int(cid)
+                    if cid > 0 or cid in cfgmod.ALLOWED_GROUP_IDS:
+                        allowed.add(cid)
+            finally:
+                src.close()
+        except Exception:
+            pass
+        added = await asyncio.to_thread(
+            self.store.import_history_examples, history_db, allowed, cfgmod.RESELLER_CHAT_IDS
+        )
+        if added:
+            self.log(f"contoh balasan owner diimpor dari history: {added} (total {self.store.owner_example_count()})")
+        return added
 
     async def _harvest_reseller_examples(self, limit_per_chat: int = 300) -> int:
         """Tarik riwayat chat reseller dan simpan pasangan pesan reseller -> balasan owner."""
