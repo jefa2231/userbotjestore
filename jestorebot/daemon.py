@@ -89,6 +89,8 @@ class AutoReplyDaemon:
         self.stop_event = asyncio.Event()
         self._buffers: dict[int, dict] = {}
         self._chat_locks: dict[int, asyncio.Lock] = {}
+        self._last_incoming: dict[int, list[str]] = {}
+        self._auto_sent: dict[int, tuple[str, float]] = {}
         self._tasks: list[asyncio.Task] = []
         self.log = logging.getLogger("jestorebot.daemon").info
 
@@ -103,6 +105,10 @@ class AutoReplyDaemon:
             self._tasks.append(asyncio.create_task(self.approval_service.poll_forever(self.stop_event)))
         self._tasks.append(asyncio.create_task(self._maintenance_loop()))
         self._tasks.append(asyncio.create_task(self._hourly_learn_loop()))
+        try:
+            await self._harvest_reseller_examples()
+        except Exception as exc:
+            self.log(f"harvest reseller awal gagal: {type(exc).__name__}: {str(exc)[:120]}")
         self.log(
             f"daemon siap: data={self.data_dir} approval={'on' if self.approval_service else 'off'} "
             f"grup={sorted(cfgmod.ALLOWED_GROUP_IDS)}"
@@ -271,6 +277,11 @@ class AutoReplyDaemon:
             self._buffers[chat_id] = buf
         buf["texts"].append(text)
         buf["raw_texts"].append(str(raw or ""))
+        if engine.is_reseller(chat_id, username=str(buf.get("username") or ""), title=str(buf.get("title") or "")):
+            pending = self._last_incoming.setdefault(chat_id, [])
+            pending.append(text)
+            if len(pending) > 10:
+                del pending[:-10]
         if msg_id:
             buf["ids"].append(msg_id)
         buf["title"] = title or buf["title"]
@@ -297,6 +308,17 @@ class AutoReplyDaemon:
             return
         # Aktivitas keluar juga memperpanjang jeda.
         self.store.touch_chat(chat_id, now)
+        # Belajar balasan manual owner di chat reseller (bukan balasan otomatis bot).
+        if engine.is_reseller(chat_id) and is_private:
+            auto = self._auto_sent.get(chat_id)
+            is_auto = bool(auto and auto[0] == text.strip() and now - auto[1] < 180)
+            if is_auto:
+                return
+            pending = self._last_incoming.pop(chat_id, [])
+            question = "\n".join(pending).strip()
+            if question and text.strip() and not engine.is_disapprove_command(text):
+                if self.store.add_reseller_example(chat_id, question, text.strip(), now):
+                    self.log(f"contoh balasan reseller disimpan chat={chat_id}")
 
     async def _debounced_flush(self, chat_id: int) -> None:
         try:
@@ -329,14 +351,17 @@ class AutoReplyDaemon:
         context = await self._recent_context(chat_id)
         memory = self._read_memory()
         corrections = self.store.recent_corrections(20)
+        reseller_examples = self.store.similar_reseller_examples(question, limit=8) if reseller_chat else None
         system = engine.build_system_prompt(lang, memory)
         user = engine.build_user_prompt(
-            question, lang=lang, context_lines=context, chat_title=title, corrections=corrections
+            question, lang=lang, context_lines=context, chat_title=title, corrections=corrections,
+            reseller_examples=reseller_examples,
         )
         if reseller_chat:
             user = (
                 "CATATAN: Chat ini RESELLER JeStore (bukan customer retail). Dia biasa lapor ada pembeli lewat dia "
-                "atau mau setoran/transfer ke owner. Jangan kasih harga retail/QRIS; set should_reply=false.\n\n" + user
+                "atau mau setoran/transfer ke owner. Ikuti contoh balasan owner sebelumnya kalau pesannya mirip; "
+                "kalau belum ada contoh/masih ragu, confidence rendah. Jangan kasih harga retail/QRIS.\n\n" + user
             )
         prompt = system + "\n\n" + user
 
@@ -359,7 +384,7 @@ class AutoReplyDaemon:
             threshold=self.confidence_threshold,
             max_chars=cfgmod.MAX_REPLY_CHARS,
             ai_error=ai_error,
-            force_approval=reseller_chat,
+            force_approval=False,
         )
         if decision["route"] == "ignore":
             self.log(f"diabaikan (tidak relevan) chat={chat_id} reason={decision.get('reason', '')[:80]}")
@@ -396,6 +421,7 @@ class AutoReplyDaemon:
         if self.client is None:
             raise RuntimeError("Client userbot belum terhubung")
         await self.client.send_message(int(chat_id), str(text))
+        self._auto_sent[int(chat_id)] = (str(text).strip(), time.time())
 
     async def _recent_context(self, chat_id: int, limit: int = 10) -> list[str]:
         if self.client is None:
@@ -467,6 +493,7 @@ class AutoReplyDaemon:
             include_bots=False,
             chat_ids=allowed,
         )
+        harvested = await self._harvest_reseller_examples()
         profile = ub.learn_from_db(
             self.data_dir / ub._DB_NAME,
             self.memory_path,
@@ -477,4 +504,43 @@ class AutoReplyDaemon:
             f"learn selesai: new_messages={stats.get('new_messages', 0)} "
             f"pairs={counts.get('qa_pairs', 0)} chats={counts.get('chats', 0)}"
         )
-        return {"stats": stats, "profile": profile}
+        return {"stats": stats, "profile": profile, "reseller_examples": harvested}
+
+    async def _harvest_reseller_examples(self, limit_per_chat: int = 300) -> int:
+        """Tarik riwayat chat reseller dan simpan pasangan pesan reseller -> balasan owner."""
+        if self.client is None:
+            return 0
+        added = 0
+        ids = set(getattr(cfgmod, "RESELLER_CHAT_IDS", set()) or set())
+        try:
+            async for dialog in self.client.iter_dialogs():
+                entity = getattr(dialog, "entity", None)
+                cid = int(getattr(dialog, "id", 0) or 0)
+                uname = str(getattr(entity, "username", "") or "")
+                if cid > 0 and engine.is_reseller(cid, username=uname, title=_display_name(entity)):
+                    ids.add(cid)
+        except Exception:
+            pass
+        for cid in ids:
+            try:
+                entity = await self.client.get_entity(int(cid))
+                msgs = await self.client.get_messages(entity, limit=int(limit_per_chat))
+                pending: list[str] = []
+                for m in reversed(list(msgs or [])):
+                    txt = str(getattr(m, "message", "") or "").strip()
+                    if not txt:
+                        continue
+                    if bool(getattr(m, "out", False)):
+                        if pending:
+                            if self.store.add_reseller_example(cid, "\n".join(pending), txt):
+                                added += 1
+                            pending = []
+                    else:
+                        pending.append(txt)
+                        if len(pending) > 5:
+                            del pending[:-5]
+            except Exception as exc:
+                self.log(f"harvest reseller {cid} gagal: {type(exc).__name__}")
+        if added:
+            self.log(f"contoh balasan reseller ditambah: {added}")
+        return added

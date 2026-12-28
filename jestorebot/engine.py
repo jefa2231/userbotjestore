@@ -108,7 +108,8 @@ def build_system_prompt(lang: str = "id", memory_text: str = "") -> str:
         "tanya harga/paket/produk (proxy atau website phishing), mau beli/order, tanya demo/script/template, garansi, "
         "bawa script sendiri, pembayaran/QRIS, website error/komplain, atau pertanyaan lanjutan yang jelas belum dijawab.\n"
         "KHUSUS chat reseller (contoh: mrfatulalit): dia reseller JeStore yang jual ke pembeli sendiri lalu setor/transfer ke owner. "
-        "Jangan pernah kasih harga retail atau QRIS ke reseller; jangan balas otomatis — set should_reply=false, owner yang urus setoran.\n"
+        "Kalau ada contoh balasan owner sebelumnya yang mirip, tiru pola dan keputusan owner itu (confidence tinggi). "
+        "Jangan kasih harga retail/QRIS ke reseller; kalau belum ada contoh yang cocok atau ragu soal setoran, set confidence rendah biar owner yang putuskan.\n"
         "Set should_reply=false (JANGAN balas, jangan bikin draft) untuk: sapaan/terima kasih/acknowledgment singkat "
         "('ok', 'sip', 'wok', 'gmn wok', 'makasih', 'oke deh'), candaan/banter/teasing ('wkwk', 'ini AI ya', 'bot', 'njir'), "
         "emoji/reaction doang, obrolan grup yang tidak berhubungan dengan JeStore, atau kalau owner sudah menangani manual "
@@ -134,6 +135,7 @@ def build_user_prompt(
     context_lines: list[str] | None = None,
     chat_title: str = "",
     corrections: list[dict] | None = None,
+    reseller_examples: list[dict] | None = None,
 ) -> str:
     parts: list[str] = []
     if chat_title:
@@ -150,6 +152,18 @@ def build_user_prompt(
                 rows.append(f"- Q: {q} -> A: {a}")
         if rows:
             parts.append("Koreksi owner sebelumnya (ikuti gaya/keputusan ini):\n" + "\n".join(rows))
+    if reseller_examples:
+        rows = []
+        for item in reseller_examples[-8:]:
+            q = str(item.get("question", ""))[:220].replace("\n", " ")
+            a = str(item.get("answer", ""))[:320].replace("\n", " ")
+            if q and a:
+                rows.append(f"- Pesan reseller: {q} -> Balasan owner: {a}")
+        if rows:
+            parts.append(
+                "Contoh balasan owner sebelumnya ke reseller ini (WAJIB ditiru pola/keputusannya kalau pesannya mirip):\n"
+                + "\n".join(rows)
+            )
     parts.append(f"Bahasa pelanggan: {lang}\nPesan pelanggan terbaru:\n{question}\n\nBalas dengan JSON saja.")
     return "\n\n".join(parts)
 

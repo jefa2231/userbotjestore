@@ -79,6 +79,14 @@ class StateStore:
                         corrected_text TEXT NOT NULL DEFAULT '',
                         created_at REAL NOT NULL
                     );
+                    CREATE TABLE IF NOT EXISTS reseller_examples (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        chat_id INTEGER NOT NULL,
+                        question TEXT NOT NULL DEFAULT '',
+                        answer TEXT NOT NULL DEFAULT '',
+                        created_at REAL NOT NULL,
+                        UNIQUE(chat_id, question, answer)
+                    );
                     """
                 )
                 cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(approvals)").fetchall()}
@@ -267,6 +275,56 @@ class StateStore:
                 return int(cur.lastrowid)
             finally:
                 conn.close()
+
+    # --- reseller examples (belajar balasan owner ke reseller) ------------
+    def add_reseller_example(self, chat_id: int, question: str, answer: str, now: float | None = None) -> bool:
+        q = str(question or "").strip()[:1000]
+        a = str(answer or "").strip()[:1000]
+        if not q or not a:
+            return False
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO reseller_examples(chat_id, question, answer, created_at) VALUES(?,?,?,?)",
+                    (int(chat_id), q, a, _now(now)),
+                )
+                conn.commit()
+                return cur.rowcount > 0
+            finally:
+                conn.close()
+
+    def reseller_examples(self, limit: int = 200) -> list[dict]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT chat_id, question, answer, created_at FROM reseller_examples ORDER BY created_at DESC LIMIT ?",
+                    (max(1, int(limit)),),
+                ).fetchall()
+                return [dict(r) for r in reversed(rows)]
+            finally:
+                conn.close()
+
+    def similar_reseller_examples(self, query: str, limit: int = 8) -> list[dict]:
+        """Contoh balasan owner yang pertanyaannya mirip dengan pesan reseller sekarang."""
+        import difflib
+        q = " ".join(str(query or "").lower().split())
+        rows = self.reseller_examples(500)
+        scored = []
+        for row in rows:
+            candidate = " ".join(str(row.get("question") or "").lower().split())
+            if not candidate:
+                continue
+            ratio = difflib.SequenceMatcher(None, q, candidate).ratio()
+            q_words = set(q.split())
+            c_words = set(candidate.split())
+            if q_words and c_words:
+                ratio = max(ratio, len(q_words & c_words) / max(1, len(q_words | c_words)))
+            if ratio >= 0.35:
+                scored.append((ratio, float(row.get("created_at") or 0), row))
+        scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        return [row for _, _, row in scored[: max(1, int(limit))]]
 
     def recent_corrections(self, limit: int = 20) -> list[dict]:
         with self._lock:
