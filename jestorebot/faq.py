@@ -11,9 +11,9 @@ FAQ_ENTRIES: list[dict] = [
     {
         "key": "proxy_price",
         "facts": [
-            "Harga PROXY (bukan website): 1 hari 30.000 IDR, 1 minggu 120.000 IDR, 1 bulan 300.000 IDR untuk sekarang.",
+            "Harga Proxy (produk terpisah dari website phishing): 1 hari 30.000 IDR, 1 minggu 120.000 IDR, 1 bulan 300.000 IDR untuk sekarang.",
             "Harga proxy 1 bulan 350.000 IDR baru berlaku mulai Januari 2027.",
-            "Kalau pelanggan hanya menyebut '1d 1user' atau '1 hari' tanpa kata website, itu maksudnya PROXY, bukan website.",
+            "Kalau pelanggan hanya menyebut '1d 1user', '1 hari', atau 'proxy' tanpa kata website/phishing, itu maksudnya PROXY, bukan website phishing.",
         ],
         "keywords": [
             "harga proxy", "proxy berapa", "proxy nya berapa", "proxy brp", "proxy price",
@@ -30,19 +30,21 @@ FAQ_ENTRIES: list[dict] = [
     {
         "key": "website_price",
         "facts": [
-            "Harga website: 40.000 IDR untuk 1 minggu, 80.000 IDR untuk 1 bulan.",
+            "Produk JeStore ada DUA: (1) Website phishing (script/template website phishing) dan (2) Proxy. Harganya beda, jangan dicampur.",
+            "Harga Website phishing: 40.000 IDR untuk 1 minggu, 80.000 IDR untuk 1 bulan.",
         ],
         "keywords": [
-            "harga website", "website berapa", "web berapa", "harga web", "biaya website",
+            "website phishing", "web phishing", "script phishing", "phishing berapa",
+            "harga phishing", "harga website", "website berapa", "web berapa", "harga web", "biaya website",
             "website nya berapa", "web nya berapa", "website ny berapa", "web ny berapa",
             "harga web id", "web id berapa", "berapa harganya", "brp harga", "harga script",
             "harga template", "price website", "website price", "how much website",
             "cost website", "how much is web", "website price", "网站多少钱", "价格", "多少钱",
         ],
         "fallback": {
-            "id": "website 40.000 IDR/minggu atau 80.000 IDR/bulan ya kak",
-            "en": "website is 40,000 IDR for 1 week or 80,000 IDR for 1 month",
-            "zh": "网站是 40,000 IDR 一周，80,000 IDR 一个月",
+            "id": "website phishing 40.000 IDR/minggu atau 80.000 IDR/bulan ya kak",
+            "en": "phishing website is 40,000 IDR for 1 week or 80,000 IDR for 1 month",
+            "zh": "钓鱼网站是 40,000 IDR 一周，80,000 IDR 一个月",
         },
     },
     {

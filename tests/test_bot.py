@@ -24,10 +24,17 @@ class EngineAndFaqTests(unittest.TestCase):
         self.assertIn("jestore", text)
         self.assertIn("QRIS", text)
         self.assertIn("garansi", text.lower())
+        self.assertIn("Website phishing", text)
+        self.assertIn("Proxy", text)
+        self.assertIn("30.000 IDR", text)
+        self.assertIn("120.000 IDR", text)
+        self.assertIn("300.000 IDR", text)
 
     def test_faq_match_price_demo_warranty_own_script_error_payment(self):
         self.assertEqual(faq.match_faq("kak website nya berapa harga nya?"), "website_price")
         self.assertEqual(faq.match_faq("1d 1user"), "proxy_price")
+        self.assertEqual(faq.match_faq("website phishing berapa harganya?"), "website_price")
+        self.assertEqual(faq.match_faq("harga script phishing 1 bulan"), "website_price")
         self.assertEqual(faq.match_faq("harga proxy 1 minggu berapa?"), "proxy_price")
         self.assertIn("30k", faq.fallback_answer("proxy_price", "id"))
         self.assertEqual(faq.match_faq("ada demo template ga?"), "demo_script")
