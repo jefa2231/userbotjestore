@@ -10,10 +10,11 @@ Bot auto-reply Telegram untuk **JeStore**. Jalan pakai sesi userbot Telegram (Te
 - Grup lain, channel, dan chat dengan bot diabaikan.
 - Debounce 2 detik: beberapa pesan beruntun dijawab sekali.
 - `/disapprove` (dikirim akun owner di private chat) menjeda auto-reply di chat itu sampai **30 menit tanpa aktivitas keluar/masuk**. Aktivitas apa pun memperpanjang timer; setelah 30 menit kosong, auto-reply aktif lagi di aktivitas berikutnya. Pesan perintah `/disapprove` dihapus dari chat customer.
-- Draft yang ragu (confidence < 0.72, error AI tanpa FAQ, atau balasan terlalu panjang) dikirim ke grup **Reply Bot** (`-5049065862`) dengan tombol inline **Approve / Reject / Edit** lewat bot `@jestore_approvals_bot` (bot terpisah; tidak bentrok dengan bridge `@jestorereply_bot`).
+- Draft yang ragu (confidence < 0.72, error AI tanpa FAQ, atau balasan terlalu panjang) dikirim ke grup **Reply Bot** (`-5049065862`) dengan tombol inline **Approve / Reject / Edit Balasan / Edit Alasan** lewat bot `@jestore_approvals_bot` (bot terpisah; tidak bentrok dengan bridge `@jestorereply_bot`).
   - **Approve** → draft dikirim ke customer.
   - **Reject** → diabaikan.
-  - **Edit** → reply pesan approval dengan teks yang benar → teks itu dikirim ke customer dan disimpan sebagai koreksi untuk pembelajaran AI.
+  - **Edit Balasan** → reply pesan approval dengan teks balasan yang benar → teks itu dikirim ke customer dan disimpan sebagai koreksi untuk pembelajaran AI.
+  - **Edit Alasan** → reply pesan approval dengan alasan yang benar → alasan kartu diperbarui dan disimpan sebagai koreksi alasan untuk pembelajaran AI berikutnya (tidak mengirim balasan ke customer).
   - Fallback: reply pesan approval dengan `ok`/`ya`/`kirim` = approve, `no`/`batal`/`jangan` = reject, teks lain = revisi.
 - Jawaban AI memakai fakta bisnis terkini (menang atas data grup lama):
   - Website **40.000 IDR / 1 minggu**, **80.000 IDR / 1 bulan**.
@@ -93,7 +94,8 @@ Setelah `install-windows`, reboot lalu login Windows: watchdog jalan otomatis (T
 - `JESTORE_MEMORY_PATH` — override lokasi file memori markdown
 - `JESTORE_OPENCODE_CLI` — path `opencode-cli.exe` kalau tidak terdeteksi otomatis
 - `JESTORE_AI_PORT` — port server AI lokal (default 28995)
-- `JESTORE_AI_MODEL` — model (default `deepseek-v4.1-flash-free`)
+- `JESTORE_AI_MODEL` — model utama (default `deepseek-v4.1-flash-free`)
+- `JESTORE_AI_FALLBACK_MODELS` — daftar model cadangan dipisah koma saat model utama kena limit 503 (default: model gratis lain di provider `opencode`)
 - `JESTORE_APPROVAL_BOT_TOKEN` — override token bot approval
 - `JESTORE_CONFIDENCE_THRESHOLD` — ambang confidence kirim langsung (default 0.72)
 

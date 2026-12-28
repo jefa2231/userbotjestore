@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import glob
 import json
+import logging
 import os
 import secrets
 import shutil
@@ -23,6 +24,9 @@ from . import config as cfgmod
 
 class AIError(RuntimeError):
     pass
+
+
+logger = logging.getLogger("jestorebot.ai")
 
 
 def find_opencode_cli() -> str:
@@ -55,12 +59,22 @@ class OpenCodeAI:
         provider: str | None = None,
         exe_path: str | None = None,
         default_timeout: float | None = None,
+        fallback_models: list[str] | str | None = None,
     ):
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.port = int(port or cfgmod.AI_PORT)
         self.host = cfgmod.AI_HOST
         self.model = model or cfgmod.AI_MODEL
+        raw_fallbacks = cfgmod.AI_FALLBACK_MODELS if fallback_models is None else fallback_models
+        if isinstance(raw_fallbacks, str):
+            fallbacks = [part.strip() for part in raw_fallbacks.split(",") if part.strip()]
+        else:
+            fallbacks = [str(part).strip() for part in (raw_fallbacks or []) if str(part).strip()]
+        self.models: list[str] = []
+        for name in [self.model, *fallbacks]:
+            if name and name not in self.models:
+                self.models.append(name)
         self.provider = provider or cfgmod.AI_PROVIDER
         self.exe_path = exe_path or ""
         self.timeout = float(default_timeout or cfgmod.AI_TIMEOUT_SEC)
@@ -192,9 +206,7 @@ class OpenCodeAI:
                 pass
 
     # --- generation -------------------------------------------------------
-    def generate(self, prompt: str, timeout: float | None = None) -> str:
-        """Kirim prompt ke server AI dan kembalikan teks mentah model."""
-        wait = float(timeout or self.timeout)
+    def _generate_with_model(self, prompt: str, model_id: str, wait: float) -> str:
         last_err: Exception | None = None
         for attempt in range(2):
             sid = None
@@ -203,7 +215,7 @@ class OpenCodeAI:
                 created = self._http(
                     "POST", "/api/session",
                     {"title": "jestore-reply", "agent": "build",
-                     "model": {"providerID": self.provider, "id": self.model}},
+                     "model": {"providerID": self.provider, "id": model_id}},
                     timeout=20.0,
                 )
                 sid = str(((created or {}).get("data") or {}).get("id") or "")
@@ -220,7 +232,9 @@ class OpenCodeAI:
                 return text
             except AIError as exc:
                 last_err = exc
-                if attempt == 0 and ("HTTP 5" in str(exc) or "request gagal" in str(exc) or "Server AI" in str(exc)):
+                # Restart server cuma untuk gangguan transport/server lokal.
+                # HTTP 5xx dari model (mis. limit gratis) langsung rotasi model.
+                if attempt == 0 and ("request gagal" in str(exc) or "Server AI" in str(exc)):
                     self.stop()
                     time.sleep(0.5)
                     continue
@@ -232,3 +246,19 @@ class OpenCodeAI:
                     except Exception:
                         pass
         raise last_err or AIError("AI gagal")
+
+    def generate(self, prompt: str, timeout: float | None = None) -> str:
+        """Kirim prompt ke server AI; rotasi ke model gratis cadangan bila model utama gagal."""
+        wait = float(timeout or self.timeout)
+        errors: list[str] = []
+        for idx, model_id in enumerate(self.models):
+            try:
+                return self._generate_with_model(prompt, model_id, wait)
+            except AIError as exc:
+                errors.append(f"{model_id}: {exc}")
+                if idx + 1 < len(self.models):
+                    logger.warning(
+                        "AI model %s gagal (%s), coba %s",
+                        model_id, str(exc)[:160], self.models[idx + 1],
+                    )
+        raise AIError("; ".join(errors[-4:]) or "AI gagal")

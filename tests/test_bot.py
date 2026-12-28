@@ -11,7 +11,7 @@ from jestorebot import approval as ap
 from jestorebot import config as cfg
 from jestorebot import daemon as daemon_mod
 from jestorebot import engine, faq
-from jestorebot.ai import OpenCodeAI
+from jestorebot.ai import AIError, OpenCodeAI
 from jestorebot.store import StateStore
 
 
@@ -644,6 +644,49 @@ class AIConfigTests(unittest.TestCase):
             rec = json.loads((Path(tmp) / "ai-server.json").read_text(encoding="utf-8"))
             self.assertEqual(rec["port"], 28996)
             self.assertTrue(rec["password"])
+
+    def test_ai_client_builds_primary_plus_fallback_model_chain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ai = OpenCodeAI(tmp, port=28996, fallback_models="muse-ember-1.1-free, hy4-flash-free")
+            self.assertEqual(
+                ai.models,
+                [ai.model, "muse-ember-1.1-free", "hy4-flash-free"],
+            )
+            ai2 = OpenCodeAI(tmp, port=28996, model="custom-a", fallback_models=["custom-b", "custom-a"])
+            self.assertEqual(ai2.models, ["custom-a", "custom-b"])
+
+    def test_ai_generate_rotates_model_on_quota_503(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ai = OpenCodeAI(tmp, port=28996, model="primary-free", fallback_models="backup-free")
+            seen = []
+
+            class _Stop(Exception):
+                pass
+
+            def fake_http(method, path, payload=None, timeout=20.0):
+                seen.append((method, path, payload))
+                if method == "GET" and path == "/api/info":
+                    return {"version": "test"}
+                if method == "POST" and path == "/api/session":
+                    return {"data": {"id": "sid-" + payload["model"]["id"]}}
+                if method == "POST" and path.endswith("/generate"):
+                    model = path.split("/")[3].replace("sid-", "")
+                    if model == "primary-free":
+                        raise AIError("AI HTTP 503: Free usage limit reached")
+                    return {"data": {"text": "OK"}}
+                if method == "DELETE":
+                    return {}
+                raise AssertionError((method, path))
+
+            ai._http = fake_http
+            self.assertEqual(ai.generate("halo"), "OK")
+            created_models = [
+                p["model"]["id"] for (m, path, p) in seen
+                if m == "POST" and path == "/api/session"
+            ]
+            self.assertEqual(created_models, ["primary-free", "backup-free"])
+            # sesi model yang gagal tetap dibersihkan
+            self.assertTrue(any(m == "DELETE" and "sid-primary-free" in path for (m, path, _) in seen))
 
     def test_watchdog_vbs_not_required_in_repo(self):
         from jestorebot import windows
