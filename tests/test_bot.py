@@ -721,6 +721,23 @@ class AIConfigTests(unittest.TestCase):
             ]
             self.assertEqual(created_models, ["primary-free", "primary-free", "backup-free"])
 
+    def test_watchdog_heartbeat_age_ignores_stale_file(self):
+        import time as _time
+        from jestorebot import config as cfgmod, watchdog
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            now = _time.time()
+            started = now - 30
+            self.assertAlmostEqual(watchdog._heartbeat_age(base, started, now=now), 30.0, places=1)
+            hb = base / cfgmod.HEARTBEAT_FILE
+            hb.write_text("1\n", encoding="utf-8")
+            old = now - 100
+            os.utime(hb, (old, old))
+            self.assertAlmostEqual(watchdog._heartbeat_age(base, started, now=now), 30.0, places=1)
+            fresh = now - 4
+            os.utime(hb, (fresh, fresh))
+            self.assertAlmostEqual(watchdog._heartbeat_age(base, started, now=now), 4.0, places=1)
+
     def test_watchdog_vbs_not_required_in_repo(self):
         from jestorebot import windows
         content = windows._vbs_content()

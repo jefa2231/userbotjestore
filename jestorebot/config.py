@@ -48,6 +48,11 @@ AI_TIMEOUT_SEC = 120
 # (limit OpenCode Infinite reset otomatis). Total delay default 75 detik.
 AI_LIMIT_RETRY_DELAYS = (5.0, 10.0, 20.0, 40.0)
 
+# Watchdog: daemon menulis heartbeat berkala; watchdog restart kalau macet.
+HEARTBEAT_FILE = "daemon.heartbeat"
+HEARTBEAT_INTERVAL_SEC = 10.0
+WATCHDOG_HEARTBEAT_STALE_SEC = float(os.getenv("JESTORE_WATCHDOG_HEARTBEAT_SEC", "360"))
+
 
 def default_data_dir() -> Path:
     explicit = (os.getenv("JESTORE_BOT_DATA") or os.getenv("TG_USERBOT_DATA") or "").strip()

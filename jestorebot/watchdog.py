@@ -42,6 +42,19 @@ def _setup_log(data_dir: Path):
     return logger
 
 
+def _heartbeat_age(data_dir: Path, started: float, now: float | None = None) -> float:
+    """Umur heartbeat efektif; file lama dari proses sebelumnya diabaikan."""
+    current = time.time() if now is None else float(now)
+    hb = Path(data_dir) / cfgmod.HEARTBEAT_FILE
+    try:
+        mtime = hb.stat().st_mtime
+    except OSError:
+        return max(0.0, current - started)
+    if mtime < started:
+        return max(0.0, current - started)
+    return max(0.0, current - mtime)
+
+
 def run_watchdog(data_dir: str | None = None, extra_args: list[str] | None = None) -> int:
     base = Path(data_dir) if data_dir else cfgmod.default_data_dir()
     logger = _setup_log(base)
@@ -54,6 +67,7 @@ def run_watchdog(data_dir: str | None = None, extra_args: list[str] | None = Non
         cmd += ["--data-dir", str(base)]
     cmd += list(extra_args or [])
     logger.info("watchdog start: %s", " ".join(cmd))
+    stale_after = max(60.0, float(getattr(cfgmod, "WATCHDOG_HEARTBEAT_STALE_SEC", 360.0)))
     backoff = 5.0
     while True:
         started = time.time()
@@ -63,7 +77,24 @@ def run_watchdog(data_dir: str | None = None, extra_args: list[str] | None = Non
             logger.error("gagal start daemon: %s", type(exc).__name__)
             proc = None
         if proc is not None:
-            code = proc.wait()
+            while True:
+                code = proc.poll()
+                if code is not None:
+                    break
+                time.sleep(5.0)
+                age = _heartbeat_age(base, started)
+                if age > stale_after:
+                    logger.warning(
+                        "daemon heartbeat stale %.0fs (limit %.0fs); restart",
+                        age, stale_after,
+                    )
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=10)
+                    except Exception:
+                        pass
+                    code = proc.poll() if proc.poll() is not None else -9
+                    break
             uptime = time.time() - started
             logger.warning("daemon exited code=%s uptime=%.0fs", code, uptime)
             if uptime > 120:

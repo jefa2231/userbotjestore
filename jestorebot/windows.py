@@ -58,9 +58,15 @@ def install_windows(data_dir: Path | None = None, start_now: bool = True) -> int
     ps = (
         "$ErrorActionPreference='Stop'; "
         f"$action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument '\"{vbs}\"'; "
-        f"$trigger = New-ScheduledTaskTrigger -AtLogOn -User \"$env:USERDOMAIN\\$env:USERNAME\"; "
+        "$trigger = New-ScheduledTaskTrigger -AtLogOn -User \"$env:USERDOMAIN\\$env:USERNAME\"; "
+        # Keepalive: tiap 5 menit coba nyalakan watchdog; mutex mencegah duplikat.
+        "$rep = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) "
+        "-RepetitionInterval (New-TimeSpan -Minutes 5) -RepetitionDuration (New-TimeSpan -Days 3650); "
+        "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries "
+        "-StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero); "
         "$principal = New-ScheduledTaskPrincipal -UserId \"$env:USERDOMAIN\\$env:USERNAME\" -LogonType Interactive -RunLevel Limited; "
-        f"Register-ScheduledTask -TaskName '{TASK_NAME}' -Action $action -Trigger $trigger -Principal $principal -Force | Out-Null"
+        f"Register-ScheduledTask -TaskName '{TASK_NAME}' -Action $action -Trigger @($trigger,$rep) "
+        "-Settings $settings -Principal $principal -Force | Out-Null"
     )
     try:
         r = subprocess.run(

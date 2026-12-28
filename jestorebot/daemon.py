@@ -104,6 +104,7 @@ class AutoReplyDaemon:
             self.approval_service = self._build_approval_service()
         if self.approval_service is not None:
             self._tasks.append(asyncio.create_task(self.approval_service.poll_forever(self.stop_event)))
+        self._tasks.append(asyncio.create_task(self._heartbeat_loop()))
         self._tasks.append(asyncio.create_task(self._maintenance_loop()))
         self._tasks.append(asyncio.create_task(self._hourly_learn_loop()))
         try:
@@ -471,6 +472,20 @@ class AutoReplyDaemon:
             return ""
 
     # --- periodic tasks ---------------------------------------------------
+    async def _heartbeat_loop(self) -> None:
+        hb = self.data_dir / cfgmod.HEARTBEAT_FILE
+        interval = max(1.0, float(cfgmod.HEARTBEAT_INTERVAL_SEC))
+        while not self.stop_event.is_set():
+            try:
+                hb.write_text(f"{time.time():.3f}\n", encoding="utf-8")
+            except OSError:
+                pass
+            try:
+                await asyncio.wait_for(self.stop_event.wait(), timeout=interval)
+                break
+            except asyncio.TimeoutError:
+                pass
+
     async def _maintenance_loop(self) -> None:
         while not self.stop_event.is_set():
             try:
