@@ -1,0 +1,23 @@
+# secrets & runtime data (stored outside the repo by default)
+.env
+.env.*
+*.session
+*.session-journal
+config.json
+approval_bot.json
+profile.json
+history.sqlite3
+state.sqlite3
+ai-server.json
+memory/
+logs/
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+.venv-*/
+*.egg-info/
+.pytest_cache/
+dist/
+build/

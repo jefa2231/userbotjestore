@@ -1,0 +1,398 @@
+import asyncio
+import json
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from jestorebot import approval as ap
+from jestorebot import config as cfg
+from jestorebot import daemon as daemon_mod
+from jestorebot import engine, faq
+from jestorebot.ai import OpenCodeAI
+from jestorebot.store import StateStore
+
+
+class EngineAndFaqTests(unittest.TestCase):
+    def test_current_business_facts_are_in_prompt(self):
+        text = engine.build_system_prompt("id", "memori lama 120k 300k")
+        self.assertIn("40.000 IDR", text)
+        self.assertIn("80.000 IDR", text)
+        self.assertIn("demo.jestore.web.id", text)
+        self.assertIn("jestore", text)
+        self.assertIn("QRIS", text)
+        self.assertIn("garansi", text.lower())
+
+    def test_faq_match_price_demo_warranty_own_script_error_payment(self):
+        self.assertEqual(faq.match_faq("kak website nya berapa harga nya?"), "website_price")
+        self.assertEqual(faq.match_faq("ada demo template ga?"), "demo_script")
+        self.assertEqual(faq.match_faq("garansi website berapa lama"), "warranty")
+        self.assertEqual(faq.match_faq("saya mau pakai script sendiri bisa?"), "own_script")
+        self.assertEqual(faq.match_faq("webnya error kak tidak bisa dibuka"), "error")
+        self.assertEqual(faq.match_faq("pembayaran transfer gimana? tidak bisa bayar"), "payment")
+        self.assertIsNone(faq.match_faq("halo selamat pagi"))
+
+    def test_fallback_answers_have_exact_facts_and_languages(self):
+        self.assertIn("40.000", faq.fallback_answer("website_price", "id"))
+        self.assertIn("80,000", faq.fallback_answer("website_price", "en"))
+        self.assertIn("40,000", faq.fallback_answer("website_price", "zh"))
+        self.assertIn("demo.jestore.web.id", faq.fallback_answer("demo_script", "id"))
+        self.assertIn("jestore", faq.fallback_answer("demo_script", "id"))
+
+    def test_detect_language(self):
+        self.assertEqual(engine.detect_language("halo kak webnya berapa harga ya"), "id")
+        self.assertEqual(engine.detect_language("How much is the website price?"), "en")
+        self.assertEqual(engine.detect_language("网站多少钱"), "zh")
+
+    def test_allowed_chat_only_private_and_two_groups(self):
+        self.assertTrue(engine.is_allowed_chat(123456, True))
+        self.assertTrue(engine.is_allowed_chat(-1003876421426, False))
+        self.assertTrue(engine.is_allowed_chat(-1001971615721, False))
+        self.assertFalse(engine.is_allowed_chat(-1003034978519, False))
+        self.assertFalse(engine.is_allowed_chat(-1009999999999, True))
+        self.assertTrue(engine.is_disapprove_command("/disapprove"))
+        self.assertTrue(engine.is_disapprove_command("/disapprove@jestorereply_bot"))
+        self.assertFalse(engine.is_disapprove_command("tolong disapprove ya"))
+
+    def test_parse_ai_output_json_fenced_and_fallback(self):
+        p = engine.parse_ai_output('{"confidence": 0.9, "reply": "website 40rb/minggu ya kak", "reason": "faq"}')
+        self.assertEqual(p["confidence"], 0.9)
+        self.assertIn("40rb", p["reply"])
+        p2 = engine.parse_ai_output('```json\n{"confidence": 0.8, "reply": "Owner: siap kak", "reason": "x"}\n```')
+        self.assertEqual(p2["reply"], "siap kak")
+        self.assertGreater(p2["confidence"], 0.7)
+        p3 = engine.parse_ai_output("halo ini teks biasa")
+        self.assertLess(p3["confidence"], 0.72)
+        self.assertEqual(p3["reply"], "halo ini teks biasa")
+        p4 = engine.parse_ai_output("")
+        self.assertEqual(p4["reply"], "")
+
+    def test_route_draft(self):
+        high = engine.route_draft({"reply": "siap kak", "confidence": 0.9}, None)
+        self.assertEqual(high["route"], "send")
+        low = engine.route_draft({"reply": "siap kak", "confidence": 0.5}, None)
+        self.assertEqual(low["route"], "approval")
+        leak = engine.route_draft({"reply": "as an AI I cannot", "confidence": 0.99}, None)
+        self.assertEqual(leak["route"], "approval")
+        down_faq = engine.route_draft({"reply": "holding", "confidence": 0.0, "lang": "id"}, "website_price", ai_error=True)
+        self.assertEqual(down_faq["route"], "send")
+        self.assertIn("40.000", down_faq["text"])
+        down_unknown = engine.route_draft({"reply": "holding", "confidence": 0.0, "lang": "id"}, None, ai_error=True)
+        self.assertEqual(down_unknown["route"], "approval")
+
+
+class StoreTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = StateStore(Path(self.tmp.name) / "state.sqlite3")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_disapprove_pause_expires_after_30_min_without_activity(self):
+        now = 1_000_000.0
+        self.store.pause_chat(55, now)
+        self.assertTrue(self.store.is_paused(55, now + 10))
+        # aktivitas memperpanjang 30 menit dari aktivitas terakhir
+        self.assertTrue(self.store.is_paused(55, now + 1700))
+        self.assertTrue(self.store.is_paused(55, now + 3400))  # 1700s sejak aktivitas terakhir
+        # 30 menit tanpa aktivitas -> resume
+        self.assertFalse(self.store.is_paused(55, now + 3400 + 1800))
+        self.assertIsNone(self.store.pause_status(55, now + 9000))
+
+    def test_touch_outgoing_extends_pause(self):
+        now = 1000.0
+        self.store.pause_chat(77, now)
+        self.store.touch_chat(77, now + 1790)
+        self.assertTrue(self.store.is_paused(77, now + 1800, touch=False))
+        self.assertFalse(self.store.is_paused(77, now + 1790 + 1801, touch=False))
+
+    def test_dedupe_and_corrections(self):
+        self.assertTrue(self.store.mark_processed(10, 5, 1.0))
+        self.assertFalse(self.store.mark_processed(10, 5, 2.0))
+        self.store.add_correction("q1", "a1", 10.0)
+        self.store.add_correction("q2", "a2", 20.0)
+        rows = self.store.recent_corrections(5)
+        self.assertEqual([r["corrected_text"] for r in rows], ["a1", "a2"])
+
+    def test_approval_crud_and_by_message(self):
+        rec = self.store.create_approval(1, "Budi", "halo", "draft", "id", 0.5, "low")
+        self.assertEqual(rec["status"], "pending")
+        self.store.update_approval(rec["id"], tg_message_id=999, status="approved")
+        got = self.store.get_approval_by_message(999)
+        self.assertEqual(got["id"], rec["id"])
+        self.assertEqual(got["status"], "approved")
+
+
+class ApprovalServiceTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = StateStore(Path(self.tmp.name) / "state.sqlite3")
+        self.sent = []
+
+        class FakeAPI:
+            def __init__(self):
+                self.calls = []
+            def call(self, method, payload=None, timeout=20.0):
+                self.calls.append((method, payload or {}))
+                if method == "sendMessage":
+                    return {"message_id": 321}
+                return True
+
+        self.api = FakeAPI()
+        async def sender(chat_id, text):
+            self.sent.append((chat_id, text))
+        self.service = ap.ApprovalService(self.api, self.store, sender)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_send_request_has_inline_buttons_and_message_id(self):
+        rec = self.store.create_approval(10, "Budi", "web berapa?", "40rb kak", "id", 0.4, "low")
+        msg_id = asyncio.run(self.service.send_request(rec["id"]))
+        self.assertEqual(msg_id, 321)
+        method, payload = self.api.calls[-1]
+        self.assertEqual(method, "sendMessage")
+        kb = payload["reply_markup"]["inline_keyboard"]
+        datas = [b["callback_data"] for row in kb for b in row]
+        self.assertIn("ap:" + rec["id"], datas)
+        self.assertIn("rj:" + rec["id"], datas)
+        self.assertIn("ed:" + rec["id"], datas)
+        self.assertEqual(self.store.get_approval(rec["id"])["tg_message_id"], 321)
+
+    def _callback(self, data, user_id=cfg.OWNER_USER_ID):
+        return {"update_id": 1, "callback_query": {"id": "cb1", "from": {"id": user_id}, "data": data}}
+
+    def test_callback_approve_sends_draft_and_marks_sent(self):
+        rec = self.store.create_approval(10, "Budi", "web berapa?", "40rb kak", "id", 0.4, "low")
+        asyncio.run(self.service.send_request(rec["id"]))
+        handled = asyncio.run(self.service.handle_update(self._callback("ap:" + rec["id"])))
+        self.assertTrue(handled)
+        self.assertEqual(self.sent, [(10, "40rb kak")])
+        self.assertEqual(self.store.get_approval(rec["id"])["status"], "sent")
+
+    def test_callback_reject_does_not_send(self):
+        rec = self.store.create_approval(10, "Budi", "q", "d", "id", 0.4, "low")
+        asyncio.run(self.service.send_request(rec["id"]))
+        asyncio.run(self.service.handle_update(self._callback("rj:" + rec["id"])))
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.store.get_approval(rec["id"])["status"], "rejected")
+
+    def test_edit_button_then_owner_reply_replaces_answer_and_learns(self):
+        rec = self.store.create_approval(10, "Budi", "web error", "coba restart", "id", 0.4, "low")
+        asyncio.run(self.service.send_request(rec["id"]))
+        asyncio.run(self.service.handle_update(self._callback("ed:" + rec["id"])))
+        edit_msg = {"update_id": 2, "message": {"from": {"id": cfg.OWNER_USER_ID}, "text": "tunggu owner cek dulu ya kak",
+                                               "reply_to_message": {"message_id": 321}}}
+        asyncio.run(self.service.handle_update(edit_msg))
+        self.assertEqual(self.sent, [(10, "tunggu owner cek dulu ya kak")])
+        self.assertEqual(self.store.get_approval(rec["id"])["status"], "sent")
+        rows = self.store.recent_corrections(5)
+        self.assertEqual(rows[-1]["corrected_text"], "tunggu owner cek dulu ya kak")
+
+    def test_non_owner_callback_rejected(self):
+        rec = self.store.create_approval(10, "q", "d", "id", "id", 0.4, "low")
+        asyncio.run(self.service.handle_update(self._callback("ap:" + rec["id"], user_id=999)))
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.store.get_approval(rec["id"])["status"], "pending")
+
+
+class FakeEvent:
+    def __init__(self, chat_id, text, *, out=False, private=True, msg_id=1, sender=None, chat=None):
+        self.chat_id = chat_id
+        self.raw_text = text
+        self.out = out
+        self.is_private = private
+        self.id = msg_id
+        self.sender_id = (sender.id if sender else (cfg.OWNER_USER_ID if out else 555))
+        self._sender = sender or SimpleNamespace(id=555, first_name="Budi", bot=False)
+        self._chat = chat or (SimpleNamespace(id=chat_id, first_name="Budi") if private else SimpleNamespace(id=chat_id, title="Grup"))
+        self.deleted = False
+    async def get_sender(self):
+        return self._sender
+    async def get_chat(self):
+        return self._chat
+    async def delete(self):
+        self.deleted = True
+
+
+class FakeAI:
+    def __init__(self, raw='{"confidence": 0.95, "reply": "siap kak", "reason": "ok"}', error=None):
+        self.raw = raw
+        self.error = error
+        self.prompts = []
+    def generate(self, prompt):
+        self.prompts.append(prompt)
+        if self.error:
+            raise self.error
+        return self.raw
+
+
+class FakeClient:
+    def __init__(self):
+        self.sent = []
+        self.messages = []
+    async def send_message(self, chat_id, text):
+        self.sent.append((int(chat_id), text))
+    async def get_entity(self, chat_id):
+        return SimpleNamespace(id=chat_id)
+    async def get_messages(self, entity, limit=10):
+        return list(self.messages)[-limit:]
+    async def iter_dialogs(self):
+        if False:
+            yield None
+
+
+class FakeApprovalService:
+    def __init__(self):
+        self.requests = []
+    async def send_request(self, approval_id):
+        self.requests.append(approval_id)
+        return 1
+    async def resend_unsent(self):
+        return 0
+
+
+class DaemonTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.memory = self.dir / "memory.md"
+        self.memory.write_text("owner biasa balas singkat: siap kak", encoding="utf-8")
+        self.client = FakeClient()
+        self.ai = FakeAI()
+        self.approval = FakeApprovalService()
+        self.store = StateStore(self.dir / "state.sqlite3")
+        self.daemon = daemon_mod.AutoReplyDaemon(
+            data_dir=self.dir, memory_path=self.memory, client=self.client,
+            ai=self.ai, approval_service=self.approval, store=self.store, debounce_sec=0.01,
+        )
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    async def _send(self, ev):
+        await self.daemon._on_new_message(ev)
+
+    def test_private_incoming_replies_and_prompt_contains_facts(self):
+        async def scenario():
+            await self._send(FakeEvent(555, "kak website berapa?", msg_id=1))
+            await asyncio.sleep(0.08)
+        asyncio.run(scenario())
+        self.assertEqual(self.client.sent, [(555, "siap kak")])
+        self.assertEqual(len(self.ai.prompts), 1)
+        self.assertIn("40.000 IDR", self.ai.prompts[0])
+        self.assertIn("demo.jestore.web.id", self.ai.prompts[0])
+
+    def test_debounce_merges_consecutive_messages(self):
+        async def scenario():
+            await self._send(FakeEvent(555, "halo kak", msg_id=1))
+            await asyncio.sleep(0.005)
+            await self._send(FakeEvent(555, "web berapa?", msg_id=2))
+            await asyncio.sleep(0.08)
+        asyncio.run(scenario())
+        self.assertEqual(len(self.ai.prompts), 1)
+        self.assertIn("halo kak", self.ai.prompts[0])
+        self.assertIn("web berapa?", self.ai.prompts[0])
+        self.assertEqual(self.client.sent, [(555, "siap kak")])
+
+    def test_disallowed_group_and_bot_sender_ignored(self):
+        async def scenario():
+            await self._send(FakeEvent(-1003034978519, "halo", msg_id=1, private=False))
+            bot = SimpleNamespace(id=777, first_name="Bot", bot=True)
+            await self._send(FakeEvent(555, "halo", msg_id=2, sender=bot))
+            await asyncio.sleep(0.05)
+        asyncio.run(scenario())
+        self.assertEqual(self.client.sent, [])
+        self.assertEqual(self.ai.prompts, [])
+
+    def test_allowed_group_is_answered(self):
+        async def scenario():
+            await self._send(FakeEvent(-1003876421426, "web berapa?", msg_id=1, private=False))
+            await asyncio.sleep(0.08)
+        asyncio.run(scenario())
+        self.assertEqual(self.client.sent, [(-1003876421426, "siap kak")])
+
+    def test_disapprove_pauses_until_timeout_then_resumes(self):
+        async def scenario():
+            await self._send(FakeEvent(555, "/disapprove", out=True, msg_id=1))
+            self.assertIsNotNone(self.store.pause_status(555))
+            await self._send(FakeEvent(555, "halo kak", msg_id=2))
+            await asyncio.sleep(0.05)
+            self.assertEqual(self.client.sent, [])
+            # simulasi 30 menit tanpa aktivitas
+            self.store.pause_chat(555, time.time() - cfg.DISAPPROVE_TIMEOUT_SEC - 5)
+            await self._send(FakeEvent(555, "halo kak", msg_id=3))
+            await asyncio.sleep(0.08)
+        asyncio.run(scenario())
+        self.assertEqual(self.client.sent, [(555, "siap kak")])
+
+    def test_outgoing_normal_message_touches_pause_but_does_not_reply(self):
+        async def scenario():
+            self.store.pause_chat(555, time.time() - 1700)
+            await self._send(FakeEvent(555, "siap", out=True, msg_id=1))
+            await asyncio.sleep(0.03)
+        asyncio.run(scenario())
+        self.assertEqual(self.client.sent, [])
+        self.assertIsNotNone(self.store.pause_status(555))
+
+    def test_low_confidence_creates_approval_not_send(self):
+        self.ai.raw = '{"confidence": 0.4, "reply": "mungkin 40rb", "reason": "ragu"}'
+        async def scenario():
+            await self._send(FakeEvent(555, "ada diskon ga kak?", msg_id=1))
+            await asyncio.sleep(0.08)
+        asyncio.run(scenario())
+        self.assertEqual(self.client.sent, [])
+        self.assertEqual(len(self.approval.requests), 1)
+        rec = self.store.list_approvals()[0]
+        self.assertEqual(rec["status"], "pending")
+        self.assertEqual(rec["draft"], "mungkin 40rb")
+
+    def test_ai_error_with_faq_uses_fallback_without_approval(self):
+        self.ai.error = RuntimeError("AI down")
+        async def scenario():
+            await self._send(FakeEvent(555, "kak harga website berapa?", msg_id=1))
+            await asyncio.sleep(0.08)
+        asyncio.run(scenario())
+        self.assertEqual(len(self.client.sent), 1)
+        self.assertIn("40.000", self.client.sent[0][1])
+        self.assertEqual(self.approval.requests, [])
+
+    def test_ai_error_without_faq_goes_to_approval(self):
+        self.ai.error = RuntimeError("AI down")
+        async def scenario():
+            await self._send(FakeEvent(555, "halo apa kabar?", msg_id=1))
+            await asyncio.sleep(0.08)
+        asyncio.run(scenario())
+        self.assertEqual(self.client.sent, [])
+        self.assertEqual(len(self.approval.requests), 1)
+
+    def test_approval_send_callback_sends_as_userbot(self):
+        async def scenario():
+            await self.daemon._send_to_chat(555, "halo kak")
+        asyncio.run(scenario())
+        self.assertEqual(self.client.sent, [(555, "halo kak")])
+
+
+class AIConfigTests(unittest.TestCase):
+    def test_ai_client_reads_isolated_config_without_printing_password(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ai = OpenCodeAI(tmp, port=28996)
+            self.assertEqual(ai.base_url, "http://127.0.0.1:28996")
+            self.assertTrue(ai.password)
+            rec = json.loads((Path(tmp) / "ai-server.json").read_text(encoding="utf-8"))
+            self.assertEqual(rec["port"], 28996)
+            self.assertTrue(rec["password"])
+
+    def test_watchdog_vbs_not_required_in_repo(self):
+        from jestorebot import windows
+        content = windows._vbs_content()
+        self.assertIn("run_bot.py", content)
+        self.assertIn("watchdog", content)
+        self.assertIn("0, False", content)
+
+
+if __name__ == "__main__":
+    unittest.main()

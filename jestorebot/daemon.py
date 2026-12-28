@@ -1,0 +1,429 @@
+"""Daemon auto-reply JeStore berbasis Telethon user session.
+
+Fitur:
+- membalas private chat (semua) + 2 grup JeStore yang diizinkan saja
+- debounce pesan beruntun supaya dijawab sekali
+- `/disapprove` (dari akun owner) menjeda auto-reply sampai 30 menit tanpa
+  aktivitas keluar/masuk di chat tersebut; aktivitas berikutnya melanjutkan
+- draft ragu dikirim ke grup approval dengan tombol Approve/Reject/Edit
+- belajar (export + learn) tiap jam dari chat yang diizinkan
+- AI memakai server OpenCode terisolasi milik bot
+"""
+from __future__ import annotations
+
+import asyncio
+import inspect
+import logging
+import logging.handlers
+import time
+from pathlib import Path
+
+from . import approval as approval_mod
+from . import config as cfgmod
+from . import engine, faq
+from .ai import OpenCodeAI
+from .store import StateStore
+
+
+def setup_logging(data_dir: Path) -> None:
+    log_dir = Path(data_dir) / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    root = logging.getLogger("jestorebot")
+    root.setLevel(logging.INFO)
+    if root.handlers:
+        return
+    fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    fh = logging.handlers.RotatingFileHandler(
+        log_dir / "daemon.log", maxBytes=2_000_000, backupCount=4, encoding="utf-8"
+    )
+    fh.setFormatter(fmt)
+    sh = logging.StreamHandler()
+    sh.setFormatter(fmt)
+    root.addHandler(fh)
+    root.addHandler(sh)
+
+
+def _display_name(entity) -> str:
+    if entity is None:
+        return ""
+    title = getattr(entity, "title", None)
+    if title:
+        return str(title)
+    first = str(getattr(entity, "first_name", "") or "")
+    last = str(getattr(entity, "last_name", "") or "")
+    name = (first + " " + last).strip()
+    if name:
+        return name
+    username = getattr(entity, "username", None)
+    if username:
+        return "@" + str(username)
+    return str(getattr(entity, "id", "") or "")
+
+
+class AutoReplyDaemon:
+    def __init__(
+        self,
+        data_dir: Path | None = None,
+        memory_path: Path | None = None,
+        client=None,
+        ai=None,
+        approval_service=None,
+        store: StateStore | None = None,
+        debounce_sec: float | None = None,
+        learn_interval_sec: float | None = None,
+        confidence_threshold: float | None = None,
+    ):
+        self.data_dir = Path(data_dir) if data_dir else cfgmod.default_data_dir()
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.memory_path = Path(memory_path) if memory_path else cfgmod.default_memory_path()
+        self.store = store or StateStore(self.data_dir / "state.sqlite3")
+        self.client = client
+        self._own_client = client is None
+        self.ai = ai if ai is not None else OpenCodeAI(self.data_dir)
+        self.approval_service = approval_service
+        self.debounce_sec = float(debounce_sec if debounce_sec is not None else cfgmod.DEBOUNCE_SEC)
+        self.learn_interval_sec = float(learn_interval_sec if learn_interval_sec is not None else cfgmod.LEARN_INTERVAL_SEC)
+        self.confidence_threshold = float(
+            confidence_threshold if confidence_threshold is not None else cfgmod.CONFIDENCE_THRESHOLD
+        )
+        self.stop_event = asyncio.Event()
+        self._buffers: dict[int, dict] = {}
+        self._chat_locks: dict[int, asyncio.Lock] = {}
+        self._tasks: list[asyncio.Task] = []
+        self.log = logging.getLogger("jestorebot.daemon").info
+
+    # --- lifecycle --------------------------------------------------------
+    async def start(self) -> None:
+        setup_logging(self.data_dir)
+        if self._own_client:
+            await self._connect_userbot()
+        if self.approval_service is None:
+            self.approval_service = self._build_approval_service()
+        if self.approval_service is not None:
+            self._tasks.append(asyncio.create_task(self.approval_service.poll_forever(self.stop_event)))
+        self._tasks.append(asyncio.create_task(self._maintenance_loop()))
+        self._tasks.append(asyncio.create_task(self._hourly_learn_loop()))
+        self.log(
+            f"daemon siap: data={self.data_dir} approval={'on' if self.approval_service else 'off'} "
+            f"grup={sorted(cfgmod.ALLOWED_GROUP_IDS)}"
+        )
+        try:
+            await self.stop_event.wait()
+        finally:
+            await self.shutdown()
+
+    async def _connect_userbot(self):
+        from telethon import TelegramClient, events
+        from . import telegram_userbot as ub
+
+        cfg = ub._require_config(self.data_dir)
+        client = TelegramClient(
+            str(self.data_dir / ub._SESSION_NAME),
+            int(cfg["api_id"]),
+            cfg["api_hash"],
+        )
+        await client.connect()
+        if not await client.is_user_authorized():
+            await client.disconnect()
+            raise RuntimeError(
+                "Sesi userbot belum login. Jalankan `python -m jestorebot login` dulu."
+            )
+        client.add_event_handler(self._on_new_message, events.NewMessage())
+        self.client = client
+        self.log("userbot connected")
+
+    def _build_approval_service(self):
+        info = cfgmod.load_approval_bot(self.data_dir)
+        token = str(info.get("token") or "").strip()
+        if not token:
+            self.log("token bot approval tidak ada; draft ragu akan tersimpan pending tanpa tombol")
+            return None
+        try:
+            api = approval_mod.BotAPI(token)
+        except Exception as exc:
+            self.log(f"bot approval tidak valid: {exc}")
+            return None
+        return approval_mod.ApprovalService(
+            api,
+            self.store,
+            self._send_to_chat,
+            chat_id=cfgmod.APPROVAL_GROUP_ID,
+            logger=lambda msg: self.log(str(msg)),
+        )
+
+    async def shutdown(self) -> None:
+        self.stop_event.set()
+        for buf in list(self._buffers.values()):
+            task = buf.get("task")
+            if task and not task.done():
+                task.cancel()
+        self._buffers.clear()
+        for task in self._tasks:
+            if not task.done() and task is not asyncio.current_task():
+                task.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+        if self._own_client and self.client is not None:
+            try:
+                await self.client.disconnect()
+            except Exception:
+                pass
+            self.client = None
+        try:
+            self.ai.stop()
+        except Exception:
+            pass
+
+    # --- event handling ---------------------------------------------------
+    def _is_target_chat(self, chat_id: int, is_private: bool) -> bool:
+        return engine.is_allowed_chat(chat_id, is_private)
+
+    async def _on_new_message(self, event) -> None:
+        try:
+            await self._handle_event(event)
+        except Exception as exc:
+            self.log(f"handler error: {type(exc).__name__}: {exc}")
+
+    async def _handle_event(self, event) -> None:
+        chat_id = int(getattr(event, "chat_id", 0) or 0)
+        is_private = bool(getattr(event, "is_private", False))
+        is_outgoing = bool(getattr(event, "out", False))
+        raw = getattr(event, "raw_text", None)
+        if raw is None:
+            msg_obj = getattr(event, "message", None)
+            raw = getattr(msg_obj, "message", None) if msg_obj is not None else ""
+        text = str(raw or "").strip()
+
+        # Hanya private chat (user) dan 2 grup yang diizinkan.
+        if not self._is_target_chat(chat_id, is_private):
+            return
+        if not text:
+            return
+
+        sender = None
+        try:
+            sender = await event.get_sender()
+        except Exception:
+            sender = None
+        sender_is_bot = bool(getattr(sender, "bot", False))
+        sender_id = int(getattr(event, "sender_id", 0) or 0)
+        if sender_id == cfgmod.OWNER_USER_ID and not is_outgoing:
+            return
+
+        if is_outgoing:
+            await self._handle_outgoing(event, chat_id, is_private, text)
+            return
+
+        if sender_is_bot:
+            return
+        if engine.is_disapprove_command(text):
+            return
+
+        now = time.time()
+        # Aktivitas masuk saat pause memperpanjang timer 30 menit.
+        if self.store.is_paused(chat_id, now):
+            self.log(f"paused chat={chat_id} incoming ignored")
+            return
+        msg_id = int(getattr(event, "id", 0) or getattr(getattr(event, "message", None), "id", 0) or 0)
+        if msg_id and not self.store.mark_processed(chat_id, msg_id, now):
+            return
+
+        chat = None
+        try:
+            chat = await event.get_chat()
+        except Exception:
+            chat = None
+        title = _display_name(chat) or _display_name(sender) or str(chat_id)
+        buf = self._buffers.get(chat_id)
+        if buf is None:
+            buf = {"texts": [], "ids": [], "title": title, "is_private": is_private, "task": None}
+            self._buffers[chat_id] = buf
+        buf["texts"].append(text)
+        if msg_id:
+            buf["ids"].append(msg_id)
+        buf["title"] = title or buf["title"]
+        old_task = buf.get("task")
+        if old_task and not old_task.done():
+            old_task.cancel()
+        buf["task"] = asyncio.create_task(self._debounced_flush(chat_id))
+
+    async def _handle_outgoing(self, event, chat_id: int, is_private: bool, text: str) -> None:
+        now = time.time()
+        if is_private and engine.is_disapprove_command(text):
+            self.store.pause_chat(chat_id, now)
+            buf = self._buffers.pop(chat_id, None)
+            if buf:
+                task = buf.get("task")
+                if task and not task.done():
+                    task.cancel()
+            try:
+                await event.delete()
+            except Exception:
+                pass
+            self.log(f"chat={chat_id} dijeda /disapprove selama {int(cfgmod.DISAPPROVE_TIMEOUT_SEC)}s aktivitas")
+            return
+        # Aktivitas keluar juga memperpanjang jeda.
+        self.store.touch_chat(chat_id, now)
+
+    async def _debounced_flush(self, chat_id: int) -> None:
+        try:
+            await asyncio.sleep(max(0.0, self.debounce_sec))
+        except asyncio.CancelledError:
+            return
+        lock = self._chat_locks.setdefault(chat_id, asyncio.Lock())
+        async with lock:
+            try:
+                await self._flush_chat(chat_id)
+            except Exception as exc:
+                self.log(f"flush chat={chat_id} error: {type(exc).__name__}: {exc}")
+
+    async def _flush_chat(self, chat_id: int) -> None:
+        buf = self._buffers.pop(chat_id, None)
+        if not buf:
+            return
+        if self.store.pause_status(chat_id) is not None:
+            self.log(f"chat={chat_id} masih dijeda; draft dibatalkan")
+            return
+        texts = [t for t in buf["texts"] if str(t).strip()]
+        if not texts:
+            return
+        question = "\n".join(texts).strip()
+        title = str(buf.get("title") or chat_id)
+        lang = engine.detect_language(question)
+        faq_key = faq.match_faq(question)
+        context = await self._recent_context(chat_id)
+        memory = self._read_memory()
+        corrections = self.store.recent_corrections(20)
+        system = engine.build_system_prompt(lang, memory)
+        user = engine.build_user_prompt(
+            question, lang=lang, context_lines=context, chat_title=title, corrections=corrections
+        )
+        prompt = system + "\n\n" + user
+
+        ai_error = False
+        draft: dict
+        try:
+            raw = self.ai.generate(prompt)
+            if inspect.isawaitable(raw):
+                raw = await raw
+            draft = engine.parse_ai_output(str(raw))
+            draft["lang"] = lang
+        except Exception as exc:
+            ai_error = True
+            self.log(f"AI error chat={chat_id}: {type(exc).__name__}: {str(exc)[:160]}")
+            draft = {"reply": engine.ai_failure_hold(lang), "confidence": 0.0, "reason": "ai_unavailable", "lang": lang}
+
+        decision = engine.route_draft(
+            draft,
+            faq_key=faq_key,
+            threshold=self.confidence_threshold,
+            max_chars=cfgmod.MAX_REPLY_CHARS,
+            ai_error=ai_error,
+        )
+        if decision["route"] == "send":
+            await self._send_to_chat(chat_id, decision["text"])
+            self.log(f"auto-reply terkirim chat={chat_id} lang={lang} conf={decision.get('confidence', 0):.2f}")
+            return
+
+        record = self.store.create_approval(
+            chat_id=chat_id,
+            chat_title=title,
+            question=question,
+            draft=decision.get("text") or "",
+            language=lang,
+            confidence=float(decision.get("confidence") or 0.0),
+            reason=str(decision.get("reason") or "low_confidence"),
+        )
+        self.log(f"approval dibuat id={record['id']} chat={chat_id} reason={record['reason']}")
+        if self.approval_service is not None:
+            try:
+                await self.approval_service.send_request(record["id"])
+            except Exception as exc:
+                self.log(f"approval request id={record['id']} gagal dikirim: {type(exc).__name__}: {str(exc)[:160]}")
+
+    async def _send_to_chat(self, chat_id: int, text: str) -> None:
+        if self.client is None:
+            raise RuntimeError("Client userbot belum terhubung")
+        await self.client.send_message(int(chat_id), str(text))
+
+    async def _recent_context(self, chat_id: int, limit: int = 10) -> list[str]:
+        if self.client is None:
+            return []
+        try:
+            entity = await self.client.get_entity(int(chat_id))
+            messages = await self.client.get_messages(entity, limit=int(limit))
+            lines: list[str] = []
+            for m in reversed(list(messages or [])):
+                line = engine.format_context_line(bool(getattr(m, "out", False)), getattr(m, "message", "") or "")
+                if line:
+                    lines.append(line)
+            return lines[-limit:]
+        except Exception:
+            return []
+
+    def _read_memory(self) -> str:
+        try:
+            return self.memory_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return ""
+
+    # --- periodic tasks ---------------------------------------------------
+    async def _maintenance_loop(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                await asyncio.wait_for(self.stop_event.wait(), timeout=60.0)
+                break
+            except asyncio.TimeoutError:
+                pass
+            if self.approval_service is not None:
+                try:
+                    await self.approval_service.resend_unsent()
+                except Exception as exc:
+                    self.log(f"resend pending error: {type(exc).__name__}")
+
+    async def _hourly_learn_loop(self) -> None:
+        interval = max(5.0, float(self.learn_interval_sec))
+        while not self.stop_event.is_set():
+            try:
+                await asyncio.wait_for(self.stop_event.wait(), timeout=interval)
+                break
+            except asyncio.TimeoutError:
+                pass
+            try:
+                await self.learn_now()
+            except Exception as exc:
+                self.log(f"hourly learn error: {type(exc).__name__}: {str(exc)[:160]}")
+
+    async def learn_now(self) -> dict:
+        """Export chat yang diizinkan lalu rebuild memori gaya & profile."""
+        from . import telegram_userbot as ub
+
+        if self.client is None:
+            raise RuntimeError("Client userbot belum terhubung")
+        allowed: set[int] = set(cfgmod.ALLOWED_GROUP_IDS)
+        try:
+            async for dialog in self.client.iter_dialogs():
+                entity = getattr(dialog, "entity", None)
+                if getattr(dialog, "is_user", False) and not bool(getattr(entity, "bot", False)):
+                    cid = int(getattr(dialog, "id", 0) or 0)
+                    if cid > 0:
+                        allowed.add(cid)
+        except Exception as exc:
+            self.log(f"learn list dialogs gagal: {type(exc).__name__}")
+        stats = await ub.sync_client(
+            self.client,
+            self.data_dir / ub._DB_NAME,
+            include_bots=False,
+            chat_ids=allowed,
+        )
+        profile = ub.learn_from_db(
+            self.data_dir / ub._DB_NAME,
+            self.memory_path,
+            self.data_dir / ub._PROFILE_NAME,
+        )
+        counts = profile.get("counts") or {}
+        self.log(
+            f"learn selesai: new_messages={stats.get('new_messages', 0)} "
+            f"pairs={counts.get('qa_pairs', 0)} chats={counts.get('chats', 0)}"
+        )
+        return {"stats": stats, "profile": profile}

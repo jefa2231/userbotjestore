@@ -1,0 +1,266 @@
+"""State runtime bot: pause /disapprove, dedupe, approval, koreksi owner."""
+from __future__ import annotations
+
+import sqlite3
+import threading
+import time
+import uuid
+from pathlib import Path
+
+from . import config
+
+_APPROVAL_FIELDS = {
+    "chat_id", "chat_title", "question", "draft", "final_text", "language",
+    "confidence", "reason", "status", "tg_message_id", "tg_chat_id",
+    "awaiting_edit", "created_at", "decided_at", "sent_at", "error",
+}
+
+
+def _now(now: float | None) -> float:
+    return float(now if now is not None else time.time())
+
+
+class StateStore:
+    def __init__(self, db_path: Path | str):
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=30)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000")
+        return conn
+
+    def _init_db(self) -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS chat_pauses (
+                        chat_id INTEGER PRIMARY KEY,
+                        paused_at REAL NOT NULL,
+                        last_activity REAL NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS processed (
+                        chat_id INTEGER NOT NULL,
+                        message_id INTEGER NOT NULL,
+                        processed_at REAL NOT NULL,
+                        PRIMARY KEY (chat_id, message_id)
+                    );
+                    CREATE TABLE IF NOT EXISTS approvals (
+                        id TEXT PRIMARY KEY,
+                        chat_id INTEGER NOT NULL,
+                        chat_title TEXT NOT NULL DEFAULT '',
+                        question TEXT NOT NULL DEFAULT '',
+                        draft TEXT NOT NULL DEFAULT '',
+                        final_text TEXT NOT NULL DEFAULT '',
+                        language TEXT NOT NULL DEFAULT 'id',
+                        confidence REAL NOT NULL DEFAULT 0,
+                        reason TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL DEFAULT 'pending',
+                        tg_message_id INTEGER,
+                        tg_chat_id INTEGER,
+                        awaiting_edit INTEGER NOT NULL DEFAULT 0,
+                        created_at REAL NOT NULL,
+                        decided_at REAL,
+                        sent_at REAL,
+                        error TEXT NOT NULL DEFAULT ''
+                    );
+                    CREATE TABLE IF NOT EXISTS corrections (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        question TEXT NOT NULL DEFAULT '',
+                        corrected_text TEXT NOT NULL DEFAULT '',
+                        created_at REAL NOT NULL
+                    );
+                    """
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    # --- dedupe ---------------------------------------------------------
+    def mark_processed(self, chat_id: int, message_id: int, now: float | None = None) -> bool:
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO processed(chat_id, message_id, processed_at) VALUES(?,?,?)",
+                    (int(chat_id), int(message_id), _now(now)),
+                )
+                conn.commit()
+                return cur.rowcount > 0
+            finally:
+                conn.close()
+
+    # --- /disapprove pause ---------------------------------------------
+    def pause_chat(self, chat_id: int, now: float | None = None) -> None:
+        ts = _now(now)
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "INSERT INTO chat_pauses(chat_id, paused_at, last_activity) VALUES(?,?,?) "
+                    "ON CONFLICT(chat_id) DO UPDATE SET paused_at=excluded.paused_at, last_activity=excluded.last_activity",
+                    (int(chat_id), ts, ts),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def touch_chat(self, chat_id: int, now: float | None = None) -> bool:
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    "UPDATE chat_pauses SET last_activity=? WHERE chat_id=?",
+                    (_now(now), int(chat_id)),
+                )
+                conn.commit()
+                return cur.rowcount > 0
+            finally:
+                conn.close()
+
+    def pause_status(self, chat_id: int, now: float | None = None, timeout: float = config.DISAPPROVE_TIMEOUT_SEC) -> dict | None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute("SELECT * FROM chat_pauses WHERE chat_id=?", (int(chat_id),)).fetchone()
+                if not row:
+                    return None
+                ts = _now(now)
+                elapsed = ts - float(row["last_activity"])
+                if elapsed >= float(timeout):
+                    conn.execute("DELETE FROM chat_pauses WHERE chat_id=?", (int(chat_id),))
+                    conn.commit()
+                    return None
+                return {
+                    "paused_at": float(row["paused_at"]),
+                    "last_activity": float(row["last_activity"]),
+                    "remaining_sec": max(0.0, float(timeout) - elapsed),
+                }
+            finally:
+                conn.close()
+
+    def is_paused(self, chat_id: int, now: float | None = None, timeout: float = config.DISAPPROVE_TIMEOUT_SEC, touch: bool = True) -> bool:
+        ts = _now(now)
+        status = self.pause_status(chat_id, ts, timeout)
+        if status is None:
+            return False
+        if touch:
+            self.touch_chat(chat_id, ts)
+        return True
+
+    def clear_pause(self, chat_id: int) -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("DELETE FROM chat_pauses WHERE chat_id=?", (int(chat_id),))
+                conn.commit()
+            finally:
+                conn.close()
+
+    # --- approvals ------------------------------------------------------
+    def create_approval(
+        self,
+        chat_id: int,
+        chat_title: str,
+        question: str,
+        draft: str,
+        language: str = "id",
+        confidence: float = 0.0,
+        reason: str = "",
+        now: float | None = None,
+    ) -> dict:
+        approval_id = uuid.uuid4().hex[:10]
+        ts = _now(now)
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "INSERT INTO approvals(id, chat_id, chat_title, question, draft, language, confidence, reason, status, created_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (approval_id, int(chat_id), str(chat_title or "")[:200], str(question or "")[:3500],
+                     str(draft or "")[:3500], str(language or "id"), float(confidence or 0), str(reason or "")[:300],
+                     "pending", ts),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        return self.get_approval(approval_id)
+
+    def get_approval(self, approval_id: str) -> dict | None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute("SELECT * FROM approvals WHERE id=?", (str(approval_id),)).fetchone()
+                return dict(row) if row else None
+            finally:
+                conn.close()
+
+    def get_approval_by_message(self, tg_message_id: int) -> dict | None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM approvals WHERE tg_message_id=? ORDER BY created_at DESC LIMIT 1",
+                    (int(tg_message_id),),
+                ).fetchone()
+                return dict(row) if row else None
+            finally:
+                conn.close()
+
+    def update_approval(self, approval_id: str, **fields) -> dict | None:
+        clean = {k: v for k, v in fields.items() if k in _APPROVAL_FIELDS}
+        if not clean:
+            return self.get_approval(approval_id)
+        cols = ", ".join(f"{k}=?" for k in clean)
+        values = list(clean.values()) + [str(approval_id)]
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(f"UPDATE approvals SET {cols} WHERE id=?", values)
+                conn.commit()
+            finally:
+                conn.close()
+        return self.get_approval(approval_id)
+
+    def list_approvals(self, status: str | None = None) -> list[dict]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                if status:
+                    rows = conn.execute("SELECT * FROM approvals WHERE status=? ORDER BY created_at", (status,)).fetchall()
+                else:
+                    rows = conn.execute("SELECT * FROM approvals ORDER BY created_at").fetchall()
+                return [dict(r) for r in rows]
+            finally:
+                conn.close()
+
+    # --- corrections ----------------------------------------------------
+    def add_correction(self, question: str, corrected_text: str, now: float | None = None) -> int:
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    "INSERT INTO corrections(question, corrected_text, created_at) VALUES(?,?,?)",
+                    (str(question or "")[:500], str(corrected_text or "")[:1000], _now(now)),
+                )
+                conn.commit()
+                return int(cur.lastrowid)
+            finally:
+                conn.close()
+
+    def recent_corrections(self, limit: int = 20) -> list[dict]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT question, corrected_text, created_at FROM corrections ORDER BY created_at DESC LIMIT ?",
+                    (max(1, int(limit)),),
+                ).fetchall()
+                return [dict(r) for r in reversed(rows)]
+            finally:
+                conn.close()
