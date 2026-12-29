@@ -61,6 +61,7 @@ class OpenCodeAI:
         default_timeout: float | None = None,
         fallback_models: list[str] | str | None = None,
         limit_retry_delays: tuple[float, ...] | list[float] | None = None,
+        on_event=None,
     ):
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -81,6 +82,8 @@ class OpenCodeAI:
         self.provider = provider or cfgmod.AI_PROVIDER
         self.exe_path = exe_path or ""
         self.timeout = float(default_timeout or cfgmod.AI_TIMEOUT_SEC)
+        self.on_event = on_event
+        self.limit_wait_total = 0.0
         self._proc: subprocess.Popen | None = None
         rec_path = self.data_dir / "ai-server.json"
         rec = cfgmod.load_json(rec_path, {})
@@ -281,7 +284,13 @@ class OpenCodeAI:
                     "AI model %s kena limit, tunggu %.0fs lalu coba lagi (%d/%d)",
                     primary, delay, idx + 1, len(self.limit_retry_delays),
                 )
+                if callable(self.on_event):
+                    try:
+                        self.on_event("ai_limit_wait", float(delay))
+                    except Exception:
+                        pass
                 if delay > 0:
+                    self.limit_wait_total += float(delay)
                     time.sleep(delay)
                 try:
                     return self._generate_with_model(prompt, primary, wait)

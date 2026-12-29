@@ -68,6 +68,39 @@ _APPROVE_WORDS = frozenset("ok oke okey okay ya iya yes y setuju kirim gas lanju
 _REJECT_WORDS = frozenset("no tidak ga gak nggak ngga batal jangan tolak reject stop jangan kirim".split())
 
 
+REASON_LABELS = {
+    "payment_proof_owner_check": "Bukti transfer — owner cek manual",
+    "payment_proof_media_check": "Bukti transfer (foto/dokumen) — owner cek manual",
+    "reseller_owner_check": "Chat reseller — owner cek manual",
+    "reseller_no_example_check": "Chat reseller — belum ada contoh cocok",
+    "reseller_owner_handles": "Chat reseller — owner cek manual",
+    "media_owner_check": "Foto/dokumen masuk — owner cek manual",
+    "price_guard": "Harga di draft tidak cocok katalog",
+    "reply_payment_pii_guard": "Draft menyebut nomor/e-wallet",
+    "reply_profanity_guard": "Draft mengandung kata kasar",
+    "ai_disclosure_leak": "Draft bocor sebagai AI",
+    "reply_too_long": "Draft terlalu panjang",
+    "empty_reply": "Draft kosong",
+    "ai_unavailable": "AI tidak tersedia",
+    "low_confidence": "Keyakinan AI rendah",
+    "not_relevant": "Tidak relevan",
+    "confident": "Yakin",
+}
+
+
+def humanize_reason(reason: str) -> str:
+    """Kode internal tetap disimpan di DB/log; kartu approval pakai kalimat pendek."""
+    raw = str(reason or "").strip()
+    if not raw:
+        return "-"
+    if raw in REASON_LABELS:
+        return REASON_LABELS[raw]
+    head = raw.split()[0].rstrip(".:…")
+    if head in REASON_LABELS and raw.startswith(head):
+        return REASON_LABELS[head]
+    return raw
+
+
 def _shorten(text: str, max_len: int) -> str:
     raw = str(text or "").strip()
     if len(raw) <= max_len:
@@ -140,7 +173,7 @@ def format_approval_text(approval: dict) -> str:
         conf = float(approval.get("confidence") or 0.0)
     except (TypeError, ValueError):
         conf = 0.0
-    reason = _shorten(approval.get("reason") or "-", 160)
+    reason = _shorten(humanize_reason(str(approval.get("reason") or "-")), 160)
     suggested = str(approval.get("suggested_text") or "").strip()
     suggestion_block = f"\n\n💡 Saran AI:\n{_shorten(suggested, 1400)}" if suggested else ""
     return (
@@ -276,6 +309,49 @@ class ApprovalService:
                     self.log(f"refresh approval card {approval.get('id')} gagal: {exc}")
         return refreshed
 
+    async def close_pending_for_chat(self, chat_id: int, now: float | None = None) -> list[dict]:
+        """Tutup kartu pending saat owner sudah membalas manual di chat customer."""
+        closed = self.store.supersede_pending_approvals(int(chat_id), now)
+        for row in closed:
+            await self._edit_approval_message(
+                row, "↪️ Ditutup — owner sudah membalas manual di chat customer.", remove_buttons=True
+            )
+        if closed:
+            self.log(f"approval pending ditutup (owner balas manual) chat={chat_id} jumlah={len(closed)}")
+        return closed
+
+    async def expire_old_pending(self, max_age_sec: float | None = None, now: float | None = None) -> list[dict]:
+        age = float(cfgmod.APPROVAL_EXPIRE_SEC if max_age_sec is None else max_age_sec)
+        ts = float(now if now is not None else time.time())
+        expired = self.store.expire_pending_approvals(ts - age, now=ts)
+        for row in expired:
+            await self._edit_approval_message(
+                row, "⌛ Kadaluarsa — lewat batas waktu, tidak dikirim.", remove_buttons=True
+            )
+        if expired:
+            self.log(f"approval pending kadaluarsa: {len(expired)}")
+        return expired
+
+    async def refresh_card(self, approval_id: str, footer: str = "") -> None:
+        approval = self.store.get_approval(str(approval_id))
+        if not approval:
+            return
+        if str(approval.get("status") or "") != "pending":
+            return
+        if not approval.get("tg_message_id"):
+            try:
+                await self.send_request(str(approval_id))
+            except Exception as exc:
+                self.log(f"refresh card kirim ulang {approval_id} gagal: {exc}")
+            return
+        await self._edit_approval_message(approval, footer, remove_buttons=False)
+
+    def _event(self, kind: str, chat_id: int, reason: str = "") -> None:
+        try:
+            self.store.record_event(kind, chat_id, reason)
+        except Exception:
+            pass
+
     async def _answer_callback(self, callback_id: str, text: str, show_alert: bool = False) -> None:
         if not callback_id:
             return
@@ -320,6 +396,7 @@ class ApprovalService:
             updated = self.store.get_approval(approval_id)
             await self._edit_approval_message(updated, "❌ Ditolak — tidak dikirim.", remove_buttons=True)
             self.log(f"approval {approval_id} rejected")
+            self._event("approval_reject", int(updated.get("chat_id") or 0), str(updated.get("reason") or ""))
             return
         if not final_text:
             return
@@ -360,6 +437,7 @@ class ApprovalService:
             return
         self.store.update_approval(approval_id, status="sent", sent_at=time.time(), error="")
         updated = self.store.get_approval(approval_id)
+        self._event("approval_send", int(updated.get("chat_id") or 0), source)
         if source == "edit":
             footer = f"✏️ Diedit owner — terkirim:\n{_shorten(final_text, 800)}"
         elif source == "suggestion":
@@ -453,6 +531,7 @@ class ApprovalService:
                     remove_buttons=False,
                 )
                 self.log(f"approval {approval_id} saran dibuat ({len(suggestion)} chars)")
+                self._event("approval_suggest", int(updated.get("chat_id") or 0), str(approval.get("reason") or ""))
                 return True
             if action == "sa":
                 suggestion = str(approval.get("suggested_text") or "").strip()
@@ -557,6 +636,7 @@ class ApprovalService:
                     remove_buttons=False,
                 )
                 self.log(f"approval {approval['id']} revised via reply (awaiting approval)")
+                self._event("approval_edit", int(approval.get("chat_id") or 0), str(approval.get("reason") or ""))
                 return True
             self.log(f"approval {approval['id']} {decision['status']} via reply")
             await self._finalize(approval["id"], True, final_text, "reply-approve")
@@ -565,6 +645,7 @@ class ApprovalService:
 
     async def poll_forever(self, stop_event: asyncio.Event, offset: int | None = None) -> None:
         try:
+            await self.expire_old_pending()
             await self.refresh_pending_keyboards()
             await self.resend_unsent()
         except Exception as exc:

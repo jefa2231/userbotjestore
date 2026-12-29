@@ -26,8 +26,11 @@ RESELLER_USERNAMES: frozenset[str] = frozenset({"mrfatulalit"})
 
 DISAPPROVE_TIMEOUT_SEC = 600.0
 DEBOUNCE_SEC = 2.0
-LEARN_INTERVAL_SEC = 3600.0
+LEARN_INTERVAL_SEC = 86400.0
 APPROVAL_POLL_TIMEOUT = 10
+APPROVAL_EXPIRE_SEC = 24 * 3600.0
+DAILY_SUMMARY_SEC = 24 * 3600.0
+OWNER_LEARN_WINDOW_SEC = 900.0
 # Semua approval wajib mendarat di supergroup Reply Bot -1005964588506; kalau Telegram putus
 # sesaat, sendMessage diulang dengan jeda ini sebelum dicoba lagi di poll/resend.
 APPROVAL_SEND_RETRY_DELAYS = (0.5, 1.5, 3.0)

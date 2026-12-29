@@ -481,9 +481,13 @@ def extract_qa_pairs(conn: sqlite3.Connection, window_hours: float = _DEFAULT_WI
         "SELECT chat_id, message_id, date, sender_id, is_outgoing, text, reply_to "
         "FROM messages WHERE text <> '' ORDER BY chat_id ASC, date ASC, message_id ASC"
     ).fetchall()
+    from . import engine as engine_mod
+
     by_chat: dict[int, list[sqlite3.Row]] = defaultdict(list)
     for row in rows:
         if int(row["chat_id"]) in channel_ids:
+            continue
+        if engine_mod.has_prompt_injection(str(row["text"] or "")):
             continue
         by_chat[int(row["chat_id"])].append(row)
 
@@ -1112,14 +1116,42 @@ def render_memory_markdown(profile: dict) -> str:
     return text
 
 
+def _history_signature(conn: sqlite3.Connection) -> str:
+    row = conn.execute(
+        "SELECT COUNT(*) AS c, COALESCE(MAX(date), 0) AS max_date, "
+        "COALESCE(MAX(message_id), 0) AS max_mid FROM messages"
+    ).fetchone()
+    return f"{int(row['c'] or 0)}:{int(row['max_date'] or 0)}:{int(row['max_mid'] or 0)}"
+
+
 def learn_from_db(
     db_path: Path | str,
     memory_path: Path | str,
     profile_path: Path | str,
     window_hours: float = _DEFAULT_WINDOW_HOURS,
+    force: bool = False,
 ) -> dict:
     conn = connect_db(db_path)
     try:
+        mem = Path(memory_path)
+        prof_path = Path(profile_path)
+        signature = _history_signature(conn)
+        sig_row = conn.execute("SELECT value FROM meta WHERE key='learn_signature'").fetchone()
+        win_row = conn.execute("SELECT value FROM meta WHERE key='learn_window_hours'").fetchone()
+        same_sig = bool(
+            not force
+            and sig_row is not None
+            and str(sig_row["value"] or "") == signature
+            and win_row is not None
+            and abs(float(win_row["value"] or 0) - float(window_hours)) < 0.001
+        )
+        if same_sig and mem.exists() and prof_path.exists():
+            try:
+                cached = json.loads(prof_path.read_text(encoding="utf-8"))
+                if isinstance(cached, dict):
+                    return cached
+            except Exception:
+                pass
         pairs = extract_qa_pairs(conn, window_hours=window_hours)
         with conn:
             conn.execute("DELETE FROM qa_pairs")
@@ -1137,6 +1169,17 @@ def learn_from_db(
                 ],
             )
         profile = _build_profile(conn, pairs, window_hours)
+        with conn:
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES('learn_signature', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (signature,),
+            )
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES('learn_window_hours', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (str(window_hours),),
+            )
     finally:
         conn.close()
 
@@ -1149,10 +1192,56 @@ def learn_from_db(
         encoding="utf-8",
     )
 
-    prof_path = Path(profile_path)
     prof_path.parent.mkdir(parents=True, exist_ok=True)
     prof_path.write_text(json.dumps(profile, ensure_ascii=False, indent=2), encoding="utf-8")
     return profile
+
+
+def prune_history_db(
+    db_path: Path | str,
+    retain_days: float = 30.0,
+    *,
+    vacuum: bool = False,
+    dry_run: bool = False,
+    now: float | None = None,
+) -> dict:
+    """Buang riwayat lama + qa_pairs yatim. Default dry-run-friendly dan tidak memanggil VACUUM."""
+    path = Path(db_path)
+    result = {
+        "db": str(path),
+        "retain_days": float(retain_days),
+        "cutoff": 0,
+        "messages_to_delete": 0,
+        "qa_pairs_to_delete": 0,
+        "vacuumed": False,
+        "dry_run": bool(dry_run),
+        "size_before": path.stat().st_size if path.exists() else 0,
+        "size_after": path.stat().st_size if path.exists() else 0,
+    }
+    if not path.exists():
+        return result
+    cutoff = int(float(now if now is not None else time.time()) - max(1.0, float(retain_days)) * 86400)
+    result["cutoff"] = cutoff
+    conn = connect_db(path)
+    try:
+        msg_count = int(conn.execute("SELECT COUNT(*) FROM messages WHERE date < ?", (cutoff,)).fetchone()[0] or 0)
+        qa_count = int(conn.execute("SELECT COUNT(*) FROM qa_pairs WHERE answer_date < ?", (cutoff,)).fetchone()[0] or 0)
+        result["messages_to_delete"] = msg_count
+        result["qa_pairs_to_delete"] = qa_count
+        if not dry_run and (msg_count or qa_count):
+            with conn:
+                conn.execute("DELETE FROM qa_pairs WHERE answer_date < ?", (cutoff,))
+                conn.execute("DELETE FROM messages WHERE date < ?", (cutoff,))
+                conn.execute("DELETE FROM meta WHERE key IN ('learn_signature','learn_window_hours')")
+            if vacuum:
+                conn.isolation_level = None
+                conn.execute("VACUUM")
+                conn.isolation_level = ""
+                result["vacuumed"] = True
+    finally:
+        conn.close()
+    result["size_after"] = path.stat().st_size
+    return result
 
 
 def suggest_from_db(db_path: Path | str, query: str, limit: int = 5) -> list[dict]:

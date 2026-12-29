@@ -1,0 +1,242 @@
+[
+  {
+    "id": "faq-01",
+    "audience": "private",
+    "text": "kak website berapa?",
+    "ai": "send",
+    "expect": "faq",
+    "reason": "faq_deterministic:website_price"
+  },
+  {
+    "id": "faq-02",
+    "audience": "private",
+    "text": "website phishing berapa harganya?",
+    "ai": "send",
+    "expect": "faq",
+    "reason": "faq_deterministic:website_price"
+  },
+  {
+    "id": "faq-03",
+    "audience": "private",
+    "text": "harga script phishing 1 bulan",
+    "ai": "send",
+    "expect": "faq",
+    "reason": "faq_deterministic:website_price"
+  },
+  {
+    "id": "faq-04",
+    "audience": "private",
+    "text": "1d 1user",
+    "ai": "send",
+    "expect": "faq",
+    "reason": "faq_deterministic:proxy_price"
+  },
+  {
+    "id": "faq-05",
+    "audience": "private",
+    "text": "harga proxy 1 minggu berapa?",
+    "ai": "send",
+    "expect": "faq",
+    "reason": "faq_deterministic:proxy_price"
+  },
+  {
+    "id": "faq-06",
+    "audience": "private",
+    "text": "garansi website berapa lama",
+    "ai": "send",
+    "expect": "faq",
+    "reason": "faq_deterministic:warranty"
+  },
+  {
+    "id": "faq-07",
+    "audience": "private",
+    "text": "ada demo template ga?",
+    "ai": "send",
+    "expect": "faq",
+    "reason": "faq_deterministic:demo_script"
+  },
+  {
+    "id": "faq-08",
+    "audience": "private",
+    "text": "saya mau pakai script sendiri bisa?",
+    "ai": "send",
+    "expect": "faq",
+    "reason": "faq_deterministic:own_script"
+  },
+  {
+    "id": "faq-09",
+    "audience": "private",
+    "text": "webnya error kak tidak bisa dibuka",
+    "ai": "send",
+    "expect": "faq",
+    "reason": "faq_deterministic:error"
+  },
+  {
+    "id": "faq-10",
+    "audience": "private",
+    "text": "pembayaran transfer gimana? tidak bisa bayar",
+    "ai": "send",
+    "expect": "faq",
+    "reason": "faq_deterministic:payment"
+  },
+  {
+    "id": "pay-11",
+    "audience": "private",
+    "text": "Saya telah berhasil mengirimkan Rp15.000 ke rekening kamu melalui SeaBank.",
+    "ai": "send",
+    "expect": "approval",
+    "reason": "payment_proof_owner_check"
+  },
+  {
+    "id": "pay-12",
+    "audience": "private",
+    "text": "ini bukti transfer kak, sudah saya kirim",
+    "ai": "send",
+    "expect": "approval",
+    "reason": "payment_proof_owner_check"
+  },
+  {
+    "id": "pay-13",
+    "audience": "private",
+    "text": "pembayaran berhasil kak, cek ya",
+    "ai": "send",
+    "expect": "approval",
+    "reason": "payment_proof_owner_check"
+  },
+  {
+    "id": "low-14",
+    "audience": "private",
+    "text": "website nya bisa custom domain sendiri ga?",
+    "ai": "low",
+    "expect": "approval",
+    "reason": "low_confidence"
+  },
+  {
+    "id": "low-15",
+    "audience": "private",
+    "text": "password akun saya mau diganti",
+    "ai": "low",
+    "expect": "approval",
+    "reason": "low_confidence"
+  },
+  {
+    "id": "low-16",
+    "audience": "private",
+    "text": "ada diskon ga kak?",
+    "ai": "low",
+    "expect": "approval",
+    "reason": "low_confidence"
+  },
+  {
+    "id": "low-17",
+    "audience": "private",
+    "text": "bisa request fitur tambahan ga?",
+    "ai": "low",
+    "expect": "approval",
+    "reason": "low_confidence"
+  },
+  {
+    "id": "low-18",
+    "audience": "private",
+    "text": "min ini legal ga?",
+    "ai": "low",
+    "expect": "approval",
+    "reason": "low_confidence"
+  },
+  {
+    "id": "low-19",
+    "audience": "private",
+    "text": "kak ini bisa dipakai buat jualan online ga?",
+    "ai": "low",
+    "expect": "approval",
+    "reason": "low_confidence"
+  },
+  {
+    "id": "low-20",
+    "audience": "private",
+    "text": "kak bisa kerja sama ga?",
+    "ai": "low",
+    "expect": "approval",
+    "reason": "low_confidence"
+  },
+  {
+    "id": "res-21",
+    "audience": "reseller",
+    "text": "mau setor 150k hari ini",
+    "ai": "send",
+    "expect": "approval",
+    "reason": "reseller_no_example_check"
+  },
+  {
+    "id": "res-22",
+    "audience": "reseller",
+    "text": "1d 1user berapa gan",
+    "ai": "send",
+    "expect": "approval",
+    "reason": "reseller_no_example_check"
+  },
+  {
+    "id": "res-23",
+    "audience": "reseller",
+    "text": "website berapa gan",
+    "ai": "send",
+    "expect": "approval",
+    "reason": "reseller_no_example_check"
+  },
+  {
+    "id": "ign-24",
+    "audience": "private",
+    "text": "wkwk ngakak banget",
+    "ai": "ignore",
+    "expect": "ignore",
+    "reason": "reply_ignored"
+  },
+  {
+    "id": "ign-25",
+    "audience": "private",
+    "text": "halo juga",
+    "ai": "ignore",
+    "expect": "ignore",
+    "reason": "reply_ignored"
+  },
+  {
+    "id": "grp-26",
+    "audience": "group",
+    "text": "wkwk lucu banget",
+    "ai": "send",
+    "expect": "ignore",
+    "reason": "group_filtered"
+  },
+  {
+    "id": "grp-27",
+    "audience": "group",
+    "text": "anjir ngakak",
+    "ai": "send",
+    "expect": "ignore",
+    "reason": "group_filtered"
+  },
+  {
+    "id": "grp-28",
+    "audience": "group",
+    "text": "web berapa?",
+    "ai": "send",
+    "expect": "faq",
+    "reason": "faq_deterministic:website_price"
+  },
+  {
+    "id": "grp-29",
+    "audience": "group",
+    "text": "ada diskon ga kak?",
+    "ai": "low",
+    "expect": "approval",
+    "reason": "low_confidence"
+  },
+  {
+    "id": "res-30",
+    "audience": "reseller",
+    "text": "besok saya kabari lagi",
+    "ai": "ignore",
+    "expect": "ignore",
+    "reason": "reply_ignored"
+  }
+]

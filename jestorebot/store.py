@@ -169,6 +169,18 @@ class StateStore:
                         last_date INTEGER NOT NULL DEFAULT 0,
                         updated_at REAL NOT NULL DEFAULT 0
                     );
+                    CREATE TABLE IF NOT EXISTS bot_events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        kind TEXT NOT NULL DEFAULT '',
+                        chat_id INTEGER NOT NULL DEFAULT 0,
+                        reason TEXT NOT NULL DEFAULT '',
+                        created_at REAL NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_bot_events_kind_time ON bot_events(kind, created_at);
+                    CREATE TABLE IF NOT EXISTS bot_meta (
+                        key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL DEFAULT ''
+                    );
                     """
                 )
                 cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(approvals)").fetchall()}
@@ -406,6 +418,112 @@ class StateStore:
             finally:
                 conn.close()
 
+    def pending_approvals_for_chat(self, chat_id: int) -> list[dict]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT * FROM approvals WHERE chat_id=? AND status='pending' ORDER BY created_at",
+                    (int(chat_id),),
+                ).fetchall()
+                return [dict(r) for r in rows]
+            finally:
+                conn.close()
+
+    def _close_pending(self, where: str, params: tuple, status: str, now: float | None) -> list[dict]:
+        ts = _now(now)
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    f"SELECT * FROM approvals WHERE status='pending' AND {where} ORDER BY created_at",
+                    params,
+                ).fetchall()
+                closed: list[dict] = []
+                for row in rows:
+                    conn.execute(
+                        "UPDATE approvals SET status=?, decided_at=?, awaiting_edit=0, awaiting_reason=0 WHERE id=?",
+                        (status, ts, row["id"]),
+                    )
+                    item = dict(row)
+                    item.update({"status": status, "decided_at": ts, "awaiting_edit": 0, "awaiting_reason": 0})
+                    closed.append(item)
+                conn.commit()
+                return closed
+            finally:
+                conn.close()
+
+    def supersede_pending_approvals(self, chat_id: int, now: float | None = None) -> list[dict]:
+        """Owner sudah membalas manual: kartu pending chat itu tidak boleh dikirim lagi."""
+        return self._close_pending("chat_id=?", (int(chat_id),), "superseded", now)
+
+    def expire_pending_approvals(self, before_ts: float, now: float | None = None) -> list[dict]:
+        return self._close_pending("created_at < ?", (float(before_ts),), "expired", now)
+
+    # --- telemetry ringan -------------------------------------------------
+    def record_event(self, kind: str, chat_id: int = 0, reason: str = "", now: float | None = None) -> None:
+        k = str(kind or "").strip()[:60]
+        if not k:
+            return
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "INSERT INTO bot_events(kind, chat_id, reason, created_at) VALUES(?,?,?,?)",
+                    (k, int(chat_id or 0), str(reason or "")[:160], _now(now)),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def summary_since(self, since: float) -> dict:
+        events: dict[str, int] = {}
+        statuses: dict[str, int] = {}
+        reasons: dict[str, int] = {}
+        with self._lock:
+            conn = self._connect()
+            try:
+                for row in conn.execute(
+                    "SELECT kind, COUNT(*) AS c FROM bot_events WHERE created_at >= ? GROUP BY kind",
+                    (float(since),),
+                ).fetchall():
+                    events[str(row["kind"])] = int(row["c"] or 0)
+                for row in conn.execute(
+                    "SELECT status, COUNT(*) AS c FROM approvals WHERE created_at >= ? GROUP BY status",
+                    (float(since),),
+                ).fetchall():
+                    statuses[str(row["status"])] = int(row["c"] or 0)
+                for row in conn.execute(
+                    "SELECT reason, COUNT(*) AS c FROM approvals WHERE created_at >= ? GROUP BY reason",
+                    (float(since),),
+                ).fetchall():
+                    reasons[str(row["reason"] or "")] = int(row["c"] or 0)
+            finally:
+                conn.close()
+        return {"events": events, "approvals_by_status": statuses, "approval_reasons": reasons}
+
+    def get_meta(self, key: str, default: str = "") -> str:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute("SELECT value FROM bot_meta WHERE key=?", (str(key),)).fetchone()
+                return str(row["value"]) if row else default
+            finally:
+                conn.close()
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "INSERT INTO bot_meta(key, value) VALUES(?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (str(key), str(value)),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
     # --- owner examples (belajar semua balasan manual owner) -------------
     @staticmethod
     def audience_for(chat_id: int, reseller_ids: set[int] | frozenset[int] = frozenset()) -> str:
@@ -417,6 +535,8 @@ class StateStore:
         q = str(question or "").strip()[:1200]
         a = str(answer or "").strip()[:1200]
         if not q or not a or not engine.is_informative_example(a):
+            return False
+        if engine.has_prompt_injection(q) or engine.has_prompt_injection(a):
             return False
         with self._lock:
             conn = self._connect()
@@ -468,6 +588,8 @@ class StateStore:
         for row in rows:
             candidate = " ".join(str(row["question"] or "").lower().split())
             if not candidate or not engine.is_informative_example(str(row["answer"] or "")):
+                continue
+            if engine.has_prompt_injection(str(row["question"] or "")) or engine.has_prompt_injection(str(row["answer"] or "")):
                 continue
             ratio = _example_match_score(q, candidate)
             if target_chat is not None and int(row["chat_id"] or 0) == target_chat:
@@ -678,6 +800,8 @@ class StateStore:
         a = str(answer or "").strip()[:1000]
         if not q or not a or not engine.is_informative_example(a):
             return False
+        if engine.has_prompt_injection(q) or engine.has_prompt_injection(a):
+            return False
         with self._lock:
             conn = self._connect()
             try:
@@ -710,6 +834,8 @@ class StateStore:
         for row in rows:
             candidate = " ".join(str(row.get("question") or "").lower().split())
             if not candidate or not engine.is_informative_example(str(row.get("answer") or "")):
+                continue
+            if engine.has_prompt_injection(str(row.get("question") or "")) or engine.has_prompt_injection(str(row.get("answer") or "")):
                 continue
             ratio = _example_match_score(q, candidate)
             if ratio >= 0.42:

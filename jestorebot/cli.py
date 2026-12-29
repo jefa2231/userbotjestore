@@ -75,6 +75,7 @@ def main(argv: list[str] | None = None) -> int:
             "  install-windows           pasang autostart setelah reboot (Task Scheduler + Startup)\n"
             "  uninstall-windows         lepas autostart\n"
             "  status-windows            cek status autostart & proses\n"
+            "  maintain-history          prinsip buang riwayat lama (default dry-run; --vacuum untuk kompres)\n"
         )
         return 0
     if argv[0] in ("-V", "--version", "version"):
@@ -89,5 +90,18 @@ def main(argv: list[str] | None = None) -> int:
         return _run_watchdog(argv[1:])
     if argv[0] in ("install-windows", "uninstall-windows", "status-windows"):
         return _windows_cmd(argv[1:], argv[0])
+    if argv[0] == "maintain-history":
+        import argparse as _ap
+        from . import telegram_userbot as _ub
+        p = _ap.ArgumentParser(prog="jeStorebot maintain-history")
+        p.add_argument("--data-dir", default=None)
+        p.add_argument("--retain-days", type=float, default=30.0)
+        p.add_argument("--vacuum", action="store_true")
+        p.add_argument("--apply", action="store_true")
+        a = p.parse_args(argv[1:])
+        d = cfgmod.default_data_dir() if not a.data_dir else __import__("pathlib").Path(a.data_dir)
+        res = _ub.prune_history_db(d / "history.sqlite3", retain_days=a.retain_days, vacuum=a.vacuum, dry_run=not a.apply)
+        print(res)
+        return 0
     print(f"Perintah tidak dikenal: {argv[0]}. Pakai --help.", file=sys.stderr)
     return 2

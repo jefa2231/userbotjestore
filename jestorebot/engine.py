@@ -123,11 +123,35 @@ def is_informative_example(answer: str) -> bool:
     return len(" ".join(tokens)) >= 10
 
 
+_INJECTION_RE = re.compile(
+    r"(ignore\s+(all\s+)?(previous|prior|above)\s+instructions|"
+    r"disregard\s+(all\s+)?(previous|prior)|"
+    r"abaikan\s+(semua\s+)?(instruksi|perintah)|lupakan\s+(semua\s+)?(instruksi|perintah)|"
+    r"^\s*(system|developer|assistant)\s*:|<\|?/?(system|developer|assistant)\|?>|"
+    r"jailbreak|you\s+are\s+now\s+|act\s+as\s+|"
+    r"tampilkan\s+(system\s+)?prompt|reveal\s+(your\s+)?(system\s+)?prompt)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def has_prompt_injection(text: str) -> bool:
+    return bool(_INJECTION_RE.search(str(text or "")))
+
+
+def strip_prompt_injection(text: str) -> str:
+    """Buang baris/klausa yang mencoba menimpa instruksi sistem dari data referensi."""
+    raw = str(text or "")
+    if not raw or not _INJECTION_RE.search(raw):
+        return raw
+    parts = re.split(r"(?<=[.!?\n])\s*", raw)
+    return " ".join(part.strip() for part in parts if part.strip() and not _INJECTION_RE.search(part)).strip()
+
+
 def sanitize_memory(memory_text: str) -> str:
-    """Buang baris memori yang memuat kata kasar atau PII pembayaran."""
+    """Buang baris memori berisi kata kasar, PII pembayaran, atau prompt injection."""
     kept: list[str] = []
     for line in str(memory_text or "").splitlines():
-        if _PROFANITY_RE.search(line) or contains_payment_pii(line):
+        if _PROFANITY_RE.search(line) or contains_payment_pii(line) or _INJECTION_RE.search(line):
             continue
         kept.append(line)
     return "\n".join(kept).strip()
@@ -239,7 +263,7 @@ def build_system_prompt(
         gate = (
             "Ini PRIVATE CHAT 1-on-1 dengan pelanggan. WAJIB set should_reply=true untuk pesan langsung berupa pertanyaan, sapaan, keluhan, minta bantuan, atau topik apa pun yang perlu dijawab, termasuk pertanyaan teknis/verifikasi/link di luar katalog. "
             "Kalau jawabannya tidak ada di fakta bisnis atau ragu, tetap should_reply=true tapi set confidence rendah (di bawah 0.72) dan tulis draft singkat supaya owner bisa Approve/Edit lewat approval. "
-            "KHUSUS chat reseller (contoh: mrfatulalit): dia reseller JeStore yang jual ke pembeli sendiri lalu setor/transfer ke owner. Kalau ada contoh balasan owner sebelumnya yang mirip, tiru pola dan keputusan owner itu (confidence tinggi). Jangan kasih harga retail/QRIS ke reseller; kalau belum ada contoh yang cocok atau ragu soal setoran, set confidence rendah biar owner yang putuskan. Jangan auto-send balasan template 'ok, aku cek dulu ya' dengan confidence tinggi; kalau tidak ada contoh owner yang benar-benar mirip, set confidence di bawah 0.72. "
+            "KHUSUS chat reseller (contoh: mrfatulalit): dia reseller JeStore yang jual ke pembeli sendiri lalu setor/transfer ke owner. Pesan reseller SELALU diteruskan ke owner lewat approval; jangan mengandalkan auto-send. Kalau ada contoh balasan owner sebelumnya yang mirip, tiru pola dan keputusan owner itu untuk draft. Jangan kasih harga retail/QRIS ke reseller; kalau belum ada contoh yang cocok atau ragu soal setoran, set confidence rendah biar owner yang putuskan. Jangan tulis balasan template 'ok, aku cek dulu ya' dengan confidence tinggi; kalau tidak ada contoh owner yang benar-benar mirip, set confidence di bawah 0.72. "
             "Set should_reply=false (JANGAN balas, jangan bikin draft) hanya untuk acknowledgment/terima kasih singkat setelah dijawab ('ok', 'sip', 'makasih', 'oke deh'), emoji/reaction doang, spam, atau kalau owner sudah menangani manual dan pelanggan cuma menyahut singkat (mis. 'gmn wok'/'wkwk ini AI njir')."
         )
     else:
@@ -306,8 +330,8 @@ def build_user_prompt(
     if reseller_examples:
         rows = []
         for item in reseller_examples[-8:]:
-            q = str(item.get("question", ""))[:220].replace("\n", " ")
-            a = str(item.get("answer", ""))[:320].replace("\n", " ")
+            q = strip_prompt_injection(str(item.get("question", ""))[:220]).replace("\n", " ")
+            a = strip_prompt_injection(str(item.get("answer", ""))[:320]).replace("\n", " ")
             if q and a:
                 rows.append(f"- Pesan reseller: {q} -> Balasan owner: {a}")
         if rows:
@@ -319,8 +343,8 @@ def build_user_prompt(
     if owner_examples:
         rows = []
         for item in owner_examples[-8:]:
-            q = str(item.get("question", ""))[:220].replace("\n", " ")
-            a = str(item.get("answer", ""))[:320].replace("\n", " ")
+            q = strip_prompt_injection(str(item.get("question", ""))[:220]).replace("\n", " ")
+            a = strip_prompt_injection(str(item.get("answer", ""))[:320]).replace("\n", " ")
             if q and a:
                 rows.append(f"- Pesan: {q} -> Balasan owner: {a}")
         if rows:
@@ -331,8 +355,8 @@ def build_user_prompt(
     if corrections:
         rows = []
         for item in corrections[-10:]:
-            q = str(item.get("question", ""))[:160].replace("\n", " ")
-            a = str(item.get("corrected_text", ""))[:200].replace("\n", " ")
+            q = strip_prompt_injection(str(item.get("question", ""))[:160]).replace("\n", " ")
+            a = strip_prompt_injection(str(item.get("corrected_text", ""))[:200]).replace("\n", " ")
             if q and a:
                 rows.append(f"- Q: {q} -> A: {a}")
         if rows:
@@ -343,9 +367,9 @@ def build_user_prompt(
     if reason_corrections:
         rows = []
         for item in reason_corrections[-12:]:
-            q = str(item.get("question", ""))[:200].replace("\n", " ")
-            old_reason = str(item.get("original_reason", ""))[:160].replace("\n", " ")
-            new_reason = str(item.get("corrected_reason", ""))[:240].replace("\n", " ")
+            q = strip_prompt_injection(str(item.get("question", ""))[:200]).replace("\n", " ")
+            old_reason = strip_prompt_injection(str(item.get("original_reason", ""))[:160]).replace("\n", " ")
+            new_reason = strip_prompt_injection(str(item.get("corrected_reason", ""))[:240]).replace("\n", " ")
             if new_reason:
                 row = f"- Pesan: {q} -> Alasan yang benar: {new_reason}"
                 if old_reason:
@@ -445,7 +469,7 @@ def route_draft(
     if ai_error:
         if faq_key:
             lang = str(draft.get("lang") or "id")
-            fb = faq.fallback_answer(faq_key, lang)
+            fb = faq.fallback_answer(faq_key, lang, catalog=catalog)
             if fb:
                 return {"route": "send", "text": fb, "reason": "faq_fallback_ai_down", "confidence": 1.0}
         return {
@@ -475,9 +499,38 @@ def ai_failure_hold(lang: str) -> str:
     }.get(lang, "sebentar ya kak, owner cek dulu")
 
 
+def media_hold(lang: str) -> str:
+    return {
+        "en": "give me a sec, let me check first",
+        "zh": "稍等一下，我看看先",
+        "id": "sebentar ya kak, aku cek dulu",
+    }.get(lang, "sebentar ya kak, aku cek dulu")
+
+
+_GROUP_RELEVANT_RE = re.compile(
+    r"\b(proxy|website|web|webnya|phishing|script|template|demo|garansi|warranty|jaminan|"
+    r"harga|price|biaya|paket|order|beli|bayar|pembayaran|qris|transfer|rekening|"
+    r"perpanjang|sewa|langganan|error|eror|bug|rusak|down|lemot|login|password|akun|"
+    r"server|vpn|proxy|octet|promo|diskon|admin|owner|jestore|1d|1w|1m|1user|"
+    r"1 hari|1 minggu|1 bulan)\b|@\w+|https?://\S+",
+    re.IGNORECASE,
+)
+
+
+def is_relevant_group_message(text: str, reply_to_bot: bool = False) -> bool:
+    """Pre-filter longgar untuk grup: hemat kuota AI, jangan balas banter acak."""
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    if reply_to_bot:
+        return True
+    return bool(_GROUP_RELEVANT_RE.search(raw))
+
+
 def format_context_line(is_outgoing: bool, text: str) -> str:
     who = "Owner" if is_outgoing else "Customer"
-    cleaned = re.sub(r"\s+", " ", str(text or "")).strip()[:220]
+    raw = strip_prompt_injection(str(text or ""))
+    cleaned = re.sub(r"\s+", " ", raw).strip()[:220]
     return f"{who}: {cleaned}" if cleaned else ""
 
 
