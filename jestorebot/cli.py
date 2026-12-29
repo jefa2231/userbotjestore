@@ -98,9 +98,20 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--retain-days", type=float, default=30.0)
         p.add_argument("--vacuum", action="store_true")
         p.add_argument("--apply", action="store_true")
+        p.add_argument("--backup-dir", default=None)
+        p.add_argument("--backup-keep", type=int, default=cfgmod.HISTORY_BACKUP_KEEP)
+        p.add_argument("--no-backup", action="store_true")
         a = p.parse_args(argv[1:])
         d = cfgmod.default_data_dir() if not a.data_dir else __import__("pathlib").Path(a.data_dir)
-        res = _ub.prune_history_db(d / "history.sqlite3", retain_days=a.retain_days, vacuum=a.vacuum, dry_run=not a.apply)
+        res = _ub.prune_history_db(
+            d / "history.sqlite3",
+            retain_days=a.retain_days,
+            vacuum=a.vacuum,
+            dry_run=not a.apply,
+            backup=not a.no_backup,
+            backup_dir=a.backup_dir,
+            backup_keep=a.backup_keep,
+        )
         print(res)
         return 0
     print(f"Perintah tidak dikenal: {argv[0]}. Pakai --help.", file=sys.stderr)

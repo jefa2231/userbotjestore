@@ -1377,6 +1377,133 @@ class Round2Tests(unittest.TestCase):
         self.assertEqual(ai.limit_wait_total, 0.0)
 
 
+
+class Round3Tests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.memory = self.dir / "memory.md"
+        self.memory.write_text("owner biasa balas singkat: siap kak", encoding="utf-8")
+        self.client = FakeClient()
+        self.ai = FakeAI()
+        self.store = StateStore(self.dir / "state.sqlite3")
+        self.approval = FakeApprovalService(self.store)
+        self.daemon = daemon_mod.AutoReplyDaemon(
+            data_dir=self.dir, memory_path=self.memory, client=self.client,
+            ai=self.ai, approval_service=self.approval, store=self.store,
+            debounce_sec=0.01,
+        )
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _send_sync(self, events, wait=0.07):
+        async def scenario():
+            for ev in events:
+                await self.daemon._on_new_message(ev)
+                await asyncio.sleep(wait)
+        asyncio.run(scenario())
+
+    def test_reason_code_and_detail_are_split_in_approval_summary_and_card(self):
+        self.ai.raw = (
+            '{"confidence": 0.2, "reply": "mungkin bisa", '
+            '"reason": "pelanggan tanya domain custom belum jelas"}'
+        )
+        self._send_sync([FakeEvent(555, "website bisa pakai domain sendiri ga?", msg_id=1)])
+        rec = self.store.list_approvals()[0]
+        self.assertEqual(rec["reason"], "low_confidence")
+        self.assertEqual(rec["reason_code"], "low_confidence")
+        self.assertIn("domain custom", rec["reason_detail"])
+        summary = self.store.summary_since(0)
+        self.assertEqual(summary["approval_reasons"].get("low_confidence"), 1)
+        card = ap.format_approval_text(rec)
+        self.assertIn("Keyakinan AI rendah", card)
+        self.assertIn("domain custom", card)
+
+    def test_obvious_spam_prefiltered_without_ai_or_approval(self):
+        before = list(self.ai.prompts)
+        self._send_sync([FakeEvent(555, "jual akun ml murah ready stock", msg_id=1)])
+        self.assertEqual(self.ai.prompts, before)
+        self.assertEqual(self.client.sent, [])
+        self.assertEqual(self.store.list_approvals(), [])
+        summary = self.store.summary_since(0)
+        self.assertEqual(summary["events"].get("spam_filtered"), 1)
+
+    def test_technical_faq_answer_is_deterministic(self):
+        self._send_sync([FakeEvent(555, "kak cara pasang scriptnya gimana?", msg_id=1)])
+        self.assertEqual(self.ai.prompts, [])
+        self.assertEqual(len(self.client.sent), 1)
+        self.assertIn("owner", self.client.sent[0][1].lower())
+        self.assertEqual(self.store.list_approvals(), [])
+
+    def test_state_retention_prunes_old_events_and_finished_approvals_keeps_pending(self):
+        self.store.record_event("auto_send", 555, "old", now=1000.0)
+        old_sent = self.store.create_approval(555, "Budi", "q1", "d1", reason="low_confidence", now=1000.0)
+        self.store.update_approval(old_sent["id"], status="sent", decided_at=1000.0)
+        old_rej = self.store.create_approval(555, "Budi", "q2", "d2", reason="low_confidence", now=1000.0)
+        self.store.update_approval(old_rej["id"], status="rejected", decided_at=1000.0)
+        pending = self.store.create_approval(555, "Budi", "q3", "d3", reason="low_confidence", now=1000.0)
+        new_sent = self.store.create_approval(555, "Budi", "q4", "d4", reason="low_confidence", now=9_000_000.0)
+        self.store.update_approval(new_sent["id"], status="sent", decided_at=9_000_000.0)
+
+        dry = self.store.prune_state(
+            events_retention_days=30, approvals_retention_days=90, dry_run=True, now=10_000_000.0
+        )
+        self.assertEqual(dry["events_deleted"], 1)
+        self.assertEqual(dry["approvals_deleted"], 2)
+        self.assertEqual(len(self.store.list_approvals()), 4)
+
+        applied = self.store.prune_state(
+            events_retention_days=30, approvals_retention_days=90, now=10_000_000.0
+        )
+        self.assertEqual(applied["events_deleted"], 1)
+        self.assertEqual(applied["approvals_deleted"], 2)
+        rows = {r["id"]: r for r in self.store.list_approvals()}
+        self.assertIn(pending["id"], rows)
+        self.assertEqual(rows[pending["id"]]["status"], "pending")
+        self.assertIn(new_sent["id"], rows)
+        self.assertNotIn(old_sent["id"], rows)
+        self.assertNotIn(old_rej["id"], rows)
+
+        self.assertIsNotNone(asyncio.run(self.daemon._maybe_state_retention(now=20_000_000.0)))
+        self.assertIsNone(asyncio.run(self.daemon._maybe_state_retention(now=20_000_001.0)))
+
+    def test_callback_retry_transient_and_not_modified_treated_as_success(self):
+        import urllib.error
+
+        logs = []
+        attempts = {"answer": 0, "edit": 0}
+
+        class FlakyAPI:
+            def call(self, method, payload=None, timeout=20.0):
+                if method == "answerCallbackQuery":
+                    attempts["answer"] += 1
+                    if attempts["answer"] == 1:
+                        raise urllib.error.URLError("temporary network glitch")
+                    return True
+                if method == "editMessageText":
+                    attempts["edit"] += 1
+                    raise ap.BotAPIError("Bad Request: message is not modified")
+                return True
+
+        service = ap.ApprovalService(FlakyAPI(), self.store, self.approval.send_to_customer if hasattr(self.approval, "send_to_customer") else (lambda *a, **k: None), logger=logs.append)
+        old_delays = cfg.APPROVAL_CALLBACK_RETRY_DELAYS
+        cfg.APPROVAL_CALLBACK_RETRY_DELAYS = (0.0,)
+        try:
+            asyncio.run(service._answer_callback("cb1", "ok"))
+        finally:
+            cfg.APPROVAL_CALLBACK_RETRY_DELAYS = old_delays
+        self.assertEqual(attempts["answer"], 2)
+        self.assertFalse(any("answerCallbackQuery gagal" in line for line in logs))
+
+        rec = self.store.create_approval(10, "Budi", "q", "d", "id", 0.4, "low")
+        self.store.update_approval(rec["id"], tg_message_id=321, tg_chat_id=cfg.APPROVAL_GROUP_ID)
+        updated = self.store.get_approval(rec["id"])
+        asyncio.run(service._edit_approval_message(updated, "footer", False))
+        self.assertEqual(attempts["edit"], 1)
+        self.assertFalse(any("edit approval message gagal" in line for line in logs))
+
+
 class ReplayFixtureTests(unittest.TestCase):
     def test_replay_rejected_fixtures(self):
         fixtures = json.loads((Path(__file__).parent / "fixtures" / "replay_rejected_pii_free.json").read_text(encoding="utf-8"))
@@ -1428,6 +1555,8 @@ class ReplayFixtureTests(unittest.TestCase):
                         if case["reason"] == "group_filtered":
                             self.assertEqual(ai.prompts, [], case["id"])
                             self.assertEqual(events.get("group_filtered"), 1, case["id"])
+                        elif case["reason"] == "reply_ignored" and events.get("spam_filtered") == 1:
+                            self.assertEqual(ai.prompts, [], case["id"])
                         else:
                             self.assertEqual(events.get("reply_ignored"), 1, case["id"])
 

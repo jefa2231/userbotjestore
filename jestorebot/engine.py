@@ -442,6 +442,73 @@ def _parse_bool(value, default: bool = True) -> bool:
     return default
 
 
+_OBVIOUS_SPAM_PATTERNS = (
+    ("spam_game_account", re.compile(
+        r"\b(?:jual|dijual|open\s*order|ready\s*stok|ready\s*stock|stok\s*ready|borong|murah)\b"
+        r".{0,40}\b(?:akun|item|top\s*up|topup|diamond|dm|ml|ff|pubg|genshin|roblox|joki|chip|koin|saldo)\b"
+        r"|\b(?:akun|top\s*up|topup|diamond|joki|chip|koin)\b.{0,40}\b(?:murah|ready|jual|dijual|open\s*order)\b",
+        re.IGNORECASE,
+    )),
+    ("spam_gambling", re.compile(
+        r"\b(?:slot|gacor|maxwin|togel|judi|pinjol|pinjaman\s*online|bandar|deposit\s*slot)\b",
+        re.IGNORECASE,
+    )),
+    ("spam_investment", re.compile(
+        r"\b(?:investasi|profit\s*tetap|pump\s*signal|airdrop|crypto\s*signal|forex\s*signal|robot\s*trading)\b",
+        re.IGNORECASE,
+    )),
+    ("spam_competitor", re.compile(
+        r"\b(?:jual|open\s*order|ready\s*stok|ready\s*stock)\b.{0,40}"
+        r"\b(?:panel|source\s*code|script|template|bot|tools|apk|smm|nokos|otp|vps|hosting|domain)\b",
+        re.IGNORECASE,
+    )),
+    ("spam_services", re.compile(
+        r"\b(?:jasa\s*(?:hack|joki|suntik|sosmed|followers|likes|views)|jual\s*(?:followers|likes|views|akun))\b",
+        re.IGNORECASE,
+    )),
+)
+_NOISE_TOKENS = frozenset(
+    "ok oke okey okay siap sip sipa makasih thanks thx terima kasih wkwk wkwkwk wkwkwkwk "
+    "ngakak ngakakkk haha hahaha hehe hehehe lol xixi lucu banget "
+    "kak min om gan bang bro sis bg kk juga aja deh nih ya dong p ping test tes "
+    "anjay anjir buset gila".split()
+)
+
+
+def obvious_spam_reason(text: str) -> str:
+    """Deteksi spam/obrolan kosong yang jelas agar tidak memanggil AI atau approval.
+
+    Sengaja konservatif: hanya promo yang jelas di luar JeStore, judi/investasi,
+    atau ack/greeting pendek tanpa pertanyaan produk. Pesan berisi bukti
+    transfer/media dan chat reseller tidak lewat filter ini di daemon.
+    """
+    raw = " ".join(str(text or "").lower().split()).strip()
+    if not raw:
+        return ""
+    for code, pattern in _OBVIOUS_SPAM_PATTERNS:
+        if pattern.search(raw):
+            return code
+    if len(raw) <= 80 and "?" not in raw:
+        tokens = re.findall(r"[a-z0-9]+", raw)
+        if tokens and len(tokens) <= 8 and all(tok in _NOISE_TOKENS for tok in tokens):
+            return "offtopic_noise"
+    return ""
+
+
+def _route_decision(route: str, code: str, detail: str = "", **extra) -> dict:
+    """Hasil routing dengan kode stabil + detail AI terpisah."""
+    reason_code = str(code or "").strip() or "unknown"
+    reason_detail = str(detail or "").strip()
+    out = {
+        "route": route,
+        "reason": reason_code,
+        "reason_code": reason_code,
+        "reason_detail": reason_detail,
+    }
+    out.update(extra)
+    return out
+
+
 def route_draft(
     draft: dict,
     faq_key: str | None = None,
@@ -458,38 +525,56 @@ def route_draft(
         confidence = float(draft.get("confidence", 0.0))
     except (TypeError, ValueError):
         confidence = 0.0
-    reason = str(draft.get("reason") or "").strip()
+    ai_detail = str(draft.get("reason") or "").strip()
 
     if draft.get("should_reply") is False:
         if force_approval:
-            return {"route": "approval", "text": reply or "", "reason": force_reason or reason or "reseller_owner_handles", "confidence": 0.0}
-        return {"route": "ignore", "text": "", "reason": reason or "not_relevant", "confidence": 0.0}
+            return _route_decision(
+                "approval", force_reason or "reseller_owner_handles", ai_detail,
+                text=reply or "", confidence=0.0,
+            )
+        return _route_decision(
+            "ignore", "not_relevant", ai_detail, text="", confidence=0.0,
+        )
     if force_approval:
-        return {"route": "approval", "text": reply, "reason": force_reason or reason or "reseller_owner_handles", "confidence": confidence}
+        return _route_decision(
+            "approval", force_reason or "reseller_owner_handles", ai_detail,
+            text=reply, confidence=confidence,
+        )
     if ai_error:
         if faq_key:
             lang = str(draft.get("lang") or "id")
             fb = faq.fallback_answer(faq_key, lang, catalog=catalog)
             if fb:
-                return {"route": "send", "text": fb, "reason": "faq_fallback_ai_down", "confidence": 1.0}
-        return {
-            "route": "approval",
-            "text": reply or "",
-            "reason": reason or "ai_unavailable",
-            "confidence": 0.0,
-            "ai_error": True,
-        }
+                return _route_decision(
+                    "send", "faq_fallback_ai_down", "", text=fb, confidence=1.0,
+                )
+        return _route_decision(
+            "approval", "ai_unavailable", ai_detail,
+            text=reply or "", confidence=0.0, ai_error=True,
+        )
     if not reply:
-        return {"route": "approval", "text": "", "reason": reason or "empty_reply", "confidence": confidence}
+        return _route_decision(
+            "approval", "empty_reply", ai_detail, text="", confidence=confidence,
+        )
     if confidence < float(threshold):
-        return {"route": "approval", "text": reply, "reason": reason or "low_confidence", "confidence": confidence}
+        return _route_decision(
+            "approval", "low_confidence", ai_detail,
+            text=reply, confidence=confidence,
+        )
     if max_chars and len(reply) > int(max_chars):
-        return {"route": "approval", "text": reply, "reason": "reply_too_long", "confidence": confidence}
+        return _route_decision(
+            "approval", "reply_too_long", ai_detail,
+            text=reply, confidence=confidence,
+        )
     guard = reply_guard_reason(reply, catalog_mod.price_values(catalog))
     if guard:
-        return {"route": "approval", "text": reply, "reason": guard, "confidence": confidence}
-    return {"route": "send", "text": reply, "reason": reason or "confident", "confidence": confidence}
-
+        return _route_decision(
+            "approval", guard, ai_detail, text=reply, confidence=confidence,
+        )
+    return _route_decision(
+        "send", "confident", ai_detail, text=reply, confidence=confidence,
+    )
 
 def ai_failure_hold(lang: str) -> str:
     return {

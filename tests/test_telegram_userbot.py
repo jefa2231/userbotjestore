@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -490,6 +491,33 @@ class HistoryMaintenanceTests(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM messages WHERE date < ?", (applied["cutoff"],)).fetchone()[0], 0)
         finally:
             conn.close()
+
+
+    def test_backup_history_rotation_and_prune_backup(self):
+        client, base = self._client()
+        asyncio.run(ub.sync_client(client, self.db))
+        bdir = self.dir / "backups"
+        first = ub.backup_history_db(self.db, backup_dir=bdir, keep=2, now=base)
+        second = ub.backup_history_db(self.db, backup_dir=bdir, keep=2, now=base + 10)
+        third = ub.backup_history_db(self.db, backup_dir=bdir, keep=2, now=base + 20)
+        self.assertTrue(first["created"])
+        self.assertTrue(Path(second["backup"]).exists())
+        self.assertTrue(Path(third["backup"]).exists())
+        self.assertEqual(len(list(bdir.glob("history-*.sqlite3"))), 2)
+        self.assertEqual(len(third["rotated"]), 1)
+
+        res = ub.prune_history_db(
+            self.db, retain_days=1.0, now=base + 2 * 86400,
+            backup=True, backup_dir=bdir, backup_keep=2,
+        )
+        self.assertEqual(res["messages_to_delete"], 2)
+        self.assertTrue(Path(res["backup"]).exists())
+        backup_conn = sqlite3.connect(res["backup"])
+        try:
+            self.assertEqual(backup_conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 4)
+        finally:
+            backup_conn.close()
+        self.assertLessEqual(len(list(bdir.glob("history-*.sqlite3"))), 2)
 
 
 if __name__ == "__main__":

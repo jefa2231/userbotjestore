@@ -129,11 +129,31 @@ FAQ_ENTRIES: list[dict] = [
             "zh": "先等 owner 回复一下，让他修好",
         },
     },
+    {
+        "key": "technical_support",
+        "facts": [
+            "Pertanyaan teknis pemasangan/penggunaan yang tidak ada di fakta lain: minta customer menunggu balasan owner; jangan mengarang langkah teknis.",
+        ],
+        "keywords": [
+            "cara pasang", "cara install", "cara setting", "cara seting", "cara upload",
+            "cara pakai", "cara pake", "cara mengatur", "cara bikin", "tutorial",
+            "how to install", "how to setup", "how to use", "怎么安装", "怎么设置",
+            "使用方法", "怎么用",
+        ],
+        "fallback": {
+            "id": "untuk teknis pemasangan/penggunaan, tunggu balasan owner dulu ya kak",
+            "en": "for setup or usage technical details, please wait for the owner's reply",
+            "zh": "安装或使用方面的技术问题，先等 owner 回复一下",
+        },
+    },
 ]
 
 # Urutan penting: pembayaran dicek sebelum error supaya \"tidak bisa bayar\"
 # tidak salah masuk ke FAQ error.
-_PRIORITY = ("payment", "proxy_price", "website_price", "warranty", "own_script", "demo_script", "error")
+_PRIORITY = (
+    "payment", "proxy_price", "website_price", "warranty", "own_script",
+    "demo_script", "error", "technical_support",
+)
 
 
 def _norm(text: str) -> str:

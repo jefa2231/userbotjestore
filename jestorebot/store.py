@@ -12,10 +12,10 @@ from . import engine
 
 _APPROVAL_FIELDS = {
     "chat_id", "chat_title", "question", "draft", "final_text", "language",
-    "confidence", "reason", "status", "tg_message_id", "tg_chat_id",
-    "awaiting_edit", "created_at", "decided_at", "sent_at", "error",
-    "source_link", "original_text", "msg_ids", "reply_to_msg_id",
-    "awaiting_reason", "suggested_text",
+    "confidence", "reason", "reason_code", "reason_detail", "status",
+    "tg_message_id", "tg_chat_id", "awaiting_edit", "created_at", "decided_at",
+    "sent_at", "error", "source_link", "original_text", "msg_ids",
+    "reply_to_msg_id", "awaiting_reason", "suggested_text",
 }
 
 
@@ -191,9 +191,18 @@ class StateStore:
                     ("reply_to_msg_id", "INTEGER"),
                     ("awaiting_reason", "INTEGER NOT NULL DEFAULT 0"),
                     ("suggested_text", "TEXT NOT NULL DEFAULT ''"),
+                    ("reason_code", "TEXT NOT NULL DEFAULT ''"),
+                    ("reason_detail", "TEXT NOT NULL DEFAULT ''"),
                 ):
                     if col not in cols:
                         conn.execute(f"ALTER TABLE approvals ADD COLUMN {col} {ddl}")
+                event_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(bot_events)").fetchall()}
+                for col, ddl in (
+                    ("reason_code", "TEXT NOT NULL DEFAULT ''"),
+                    ("reason_detail", "TEXT NOT NULL DEFAULT ''"),
+                ):
+                    if col not in event_cols:
+                        conn.execute(f"ALTER TABLE bot_events ADD COLUMN {col} {ddl}")
                 # Balasan yang sudah pernah dikirim bot (approval) tidak boleh dianggap
                 # contoh manual owner saat harvest/import berikutnya.
                 conn.execute(
@@ -351,6 +360,8 @@ class StateStore:
         original_text: str = "",
         msg_ids: str = "",
         reply_to_msg_id: int | None = None,
+        reason_code: str = "",
+        reason_detail: str = "",
     ) -> dict:
         approval_id = uuid.uuid4().hex[:10]
         ts = _now(now)
@@ -358,12 +369,13 @@ class StateStore:
             conn = self._connect()
             try:
                 conn.execute(
-                    "INSERT INTO approvals(id, chat_id, chat_title, question, draft, language, confidence, reason, status, created_at, source_link, original_text, msg_ids, reply_to_msg_id) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO approvals(id, chat_id, chat_title, question, draft, language, confidence, reason, status, created_at, source_link, original_text, msg_ids, reply_to_msg_id, reason_code, reason_detail) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (approval_id, int(chat_id), str(chat_title or "")[:200], str(question or "")[:3500],
                      str(draft or "")[:3500], str(language or "id"), float(confidence or 0), str(reason or "")[:300],
                      "pending", ts, str(source_link or "")[:500], str(original_text or "")[:3500], str(msg_ids or "")[:500],
-                     int(reply_to_msg_id) if reply_to_msg_id else None),
+                     int(reply_to_msg_id) if reply_to_msg_id else None, str(reason_code or "")[:80],
+                     str(reason_detail or "")[:500]),
                 )
                 conn.commit()
             finally:
@@ -461,16 +473,28 @@ class StateStore:
         return self._close_pending("created_at < ?", (float(before_ts),), "expired", now)
 
     # --- telemetry ringan -------------------------------------------------
-    def record_event(self, kind: str, chat_id: int = 0, reason: str = "", now: float | None = None) -> None:
+    def record_event(
+        self,
+        kind: str,
+        chat_id: int = 0,
+        reason: str = "",
+        now: float | None = None,
+        reason_code: str = "",
+        reason_detail: str = "",
+    ) -> None:
         k = str(kind or "").strip()[:60]
         if not k:
             return
+        raw_reason = str(reason or "")[:160]
+        code = str(reason_code or reason or "")[:80]
+        detail = str(reason_detail or "")[:160]
         with self._lock:
             conn = self._connect()
             try:
                 conn.execute(
-                    "INSERT INTO bot_events(kind, chat_id, reason, created_at) VALUES(?,?,?,?)",
-                    (k, int(chat_id or 0), str(reason or "")[:160], _now(now)),
+                    "INSERT INTO bot_events(kind, chat_id, reason, created_at, reason_code, reason_detail) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (k, int(chat_id or 0), raw_reason, _now(now), code, detail),
                 )
                 conn.commit()
             finally:
@@ -494,13 +518,54 @@ class StateStore:
                 ).fetchall():
                     statuses[str(row["status"])] = int(row["c"] or 0)
                 for row in conn.execute(
-                    "SELECT reason, COUNT(*) AS c FROM approvals WHERE created_at >= ? GROUP BY reason",
+                    "SELECT COALESCE(NULLIF(reason_code,''), NULLIF(reason,''), 'unknown') AS reason_key, "
+                    "COUNT(*) AS c FROM approvals WHERE created_at >= ? GROUP BY reason_key",
                     (float(since),),
                 ).fetchall():
-                    reasons[str(row["reason"] or "")] = int(row["c"] or 0)
+                    reasons[str(row["reason_key"] or "unknown")] = int(row["c"] or 0)
             finally:
                 conn.close()
         return {"events": events, "approvals_by_status": statuses, "approval_reasons": reasons}
+
+    def prune_state(
+        self,
+        *,
+        events_retention_days: float = 30.0,
+        approvals_retention_days: float = 90.0,
+        dry_run: bool = False,
+        now: float | None = None,
+    ) -> dict:
+        """Buang telemetry lama dan approval non-pending lama; pending tidak disentuh."""
+        ts = _now(now)
+        events_cutoff = ts - max(1.0, float(events_retention_days)) * 86400
+        approvals_cutoff = ts - max(1.0, float(approvals_retention_days)) * 86400
+        with self._lock:
+            conn = self._connect()
+            try:
+                events_count = int(conn.execute(
+                    "SELECT COUNT(*) FROM bot_events WHERE created_at < ?", (events_cutoff,)
+                ).fetchone()[0] or 0)
+                approvals_count = int(conn.execute(
+                    "SELECT COUNT(*) FROM approvals WHERE status <> 'pending' "
+                    "AND COALESCE(decided_at, sent_at, created_at) < ?", (approvals_cutoff,)
+                ).fetchone()[0] or 0)
+                if not dry_run and (events_count or approvals_count):
+                    with conn:
+                        conn.execute("DELETE FROM bot_events WHERE created_at < ?", (events_cutoff,))
+                        conn.execute(
+                            "DELETE FROM approvals WHERE status <> 'pending' "
+                            "AND COALESCE(decided_at, sent_at, created_at) < ?",
+                            (approvals_cutoff,),
+                        )
+            finally:
+                conn.close()
+        return {
+            "events_deleted": events_count,
+            "approvals_deleted": approvals_count,
+            "events_cutoff": events_cutoff,
+            "approvals_cutoff": approvals_cutoff,
+            "dry_run": bool(dry_run),
+        }
 
     def get_meta(self, key: str, default: str = "") -> str:
         with self._lock:

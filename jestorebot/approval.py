@@ -85,6 +85,7 @@ REASON_LABELS = {
     "low_confidence": "Keyakinan AI rendah",
     "not_relevant": "Tidak relevan",
     "confident": "Yakin",
+    "faq_fallback_ai_down": "Fallback FAQ saat AI tidak tersedia",
 }
 
 
@@ -99,6 +100,24 @@ def humanize_reason(reason: str) -> str:
     if head in REASON_LABELS and raw.startswith(head):
         return REASON_LABELS[head]
     return raw
+
+
+def _is_transient_api_error(exc: Exception) -> bool:
+    text = str(exc or "").lower()
+    if any(k in text for k in (
+        "http 429", "http 500", "http 502", "http 503", "http 504",
+        "timed out", "timeout", "temporarily", "try again",
+        "connection reset", "connection aborted", "remote end closed",
+        "urlerror", "bad gateway", "service unavailable",
+    )):
+        return True
+    mod = type(exc).__module__.lower()
+    name = type(exc).__name__.lower()
+    return any(k in mod or k in name for k in ("urlerror", "timeout", "connection"))
+
+
+def approval_reason_code(approval: dict) -> str:
+    return str(approval.get("reason_code") or approval.get("reason") or "").strip()
 
 
 def _shorten(text: str, max_len: int) -> str:
@@ -184,7 +203,21 @@ def format_approval_text(approval: dict) -> str:
         conf = float(approval.get("confidence") or 0.0)
     except (TypeError, ValueError):
         conf = 0.0
-    reason = _shorten(humanize_reason(str(approval.get("reason") or "-")), 160)
+    reason_code = str(approval.get("reason_code") or "").strip()
+    raw_reason = str(approval.get("reason") or "-").strip()
+    detail = str(approval.get("reason_detail") or "").strip()
+    owner_corrected = bool(
+        reason_code and raw_reason and raw_reason != reason_code
+        and not raw_reason.startswith(reason_code)
+    )
+    if owner_corrected:
+        reason = _shorten(humanize_reason(raw_reason), 160)
+    else:
+        label = humanize_reason(reason_code or raw_reason)
+        if detail and detail not in (reason_code, raw_reason) and detail != label:
+            reason = _shorten(f"{label} — {detail}", 240)
+        else:
+            reason = _shorten(label, 160)
     suggested = str(approval.get("suggested_text") or "").strip()
     suggestion_block = f"\n\n💡 Saran AI:\n{_shorten(suggested, 1400)}" if suggested else ""
     return (
@@ -368,14 +401,26 @@ class ApprovalService:
     async def _answer_callback(self, callback_id: str, text: str, show_alert: bool = False) -> None:
         if not callback_id:
             return
-        try:
-            await asyncio.to_thread(
-                self.api.call, "answerCallbackQuery",
-                {"callback_query_id": callback_id, "text": _shorten(text, 180), "show_alert": bool(show_alert)},
-                10.0,
-            )
-        except Exception as exc:
-            self.log(f"answerCallbackQuery gagal: {exc}")
+        payload = {
+            "callback_query_id": callback_id,
+            "text": _shorten(text, 180),
+            "show_alert": bool(show_alert),
+        }
+        raw_delays = getattr(cfgmod, "APPROVAL_CALLBACK_RETRY_DELAYS", (0.0,)) or (0.0,)
+        delays = [max(0.0, float(x)) for x in raw_delays]
+        attempts = len(delays) + 1
+        for attempt in range(1, attempts + 1):
+            try:
+                await asyncio.to_thread(self.api.call, "answerCallbackQuery", payload, 10.0)
+                return
+            except Exception as exc:
+                if attempt < attempts and _is_transient_api_error(exc):
+                    delay = delays[attempt - 1]
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                    continue
+                self.log(f"answerCallbackQuery gagal: {type(exc).__name__}: {_shorten(str(exc), 160)}")
+                return
 
     async def _edit_approval_message(self, approval: dict, footer: str, remove_buttons: bool) -> None:
         msg_id = approval.get("tg_message_id")
@@ -395,7 +440,9 @@ class ApprovalService:
         try:
             await asyncio.to_thread(self.api.call, "editMessageText", payload, 15.0)
         except Exception as exc:
-            self.log(f"edit approval message gagal: {exc}")
+            if "message is not modified" in str(exc or "").lower():
+                return
+            self.log(f"edit approval message gagal: {type(exc).__name__}: {_shorten(str(exc), 160)}")
 
     async def _finalize(self, approval_id: str, approved: bool, final_text: str, source: str) -> None:
         approval = self.store.get_approval(approval_id)
@@ -410,7 +457,7 @@ class ApprovalService:
             updated = self.store.get_approval(approval_id)
             await self._edit_approval_message(updated, "❌ Ditolak — tidak dikirim.", remove_buttons=True)
             self.log(f"approval {approval_id} rejected")
-            self._event("approval_reject", int(updated.get("chat_id") or 0), str(updated.get("reason") or ""))
+            self._event("approval_reject", int(updated.get("chat_id") or 0), approval_reason_code(updated))
             return
         if not final_text:
             return
@@ -545,7 +592,7 @@ class ApprovalService:
                     remove_buttons=False,
                 )
                 self.log(f"approval {approval_id} saran dibuat ({len(suggestion)} chars)")
-                self._event("approval_suggest", int(updated.get("chat_id") or 0), str(approval.get("reason") or ""))
+                self._event("approval_suggest", int(updated.get("chat_id") or 0), approval_reason_code(updated))
                 return True
             if action == "sa":
                 suggestion = str(approval.get("suggested_text") or "").strip()
@@ -608,7 +655,8 @@ class ApprovalService:
                 except Exception as exc:
                     self.log(f"simpan koreksi alasan gagal: {type(exc).__name__}: {str(exc)[:120]}")
                 updated = self.store.update_approval(
-                    approval["id"], reason=corrected, awaiting_reason=0, awaiting_edit=0
+                    approval["id"], reason=corrected, reason_detail=corrected,
+                    awaiting_reason=0, awaiting_edit=0,
                 )
                 await self._edit_approval_message(
                     updated, "📝 Alasan diperbarui owner — belum dikirim.", remove_buttons=False
@@ -650,7 +698,7 @@ class ApprovalService:
                     remove_buttons=False,
                 )
                 self.log(f"approval {approval['id']} revised via reply (awaiting approval)")
-                self._event("approval_edit", int(approval.get("chat_id") or 0), str(approval.get("reason") or ""))
+                self._event("approval_edit", int(approval.get("chat_id") or 0), approval_reason_code(approval))
                 return True
             self.log(f"approval {approval['id']} {decision['status']} via reply")
             await self._finalize(approval["id"], True, final_text, "reply-approve")

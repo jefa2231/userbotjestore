@@ -526,9 +526,10 @@ class AutoReplyDaemon:
         reseller_chat = engine.is_reseller(chat_id, username=username, title=title)
         lang = engine.detect_language(question)
 
+        reply_to_bot = bool(buf.get("reply_to_bot") or buf.get("reply_to_msg_id"))
         # Pre-filter grup sebelum AI: hemat kuota dan hindari approval banter.
         if chat_id < 0 and not engine.is_relevant_group_message(
-            question, reply_to_bot=bool(buf.get("reply_to_bot") or buf.get("reply_to_msg_id"))
+            question, reply_to_bot=reply_to_bot
         ):
             self.log(f"grup chat={chat_id} pesan tidak relevan dilewati")
             try:
@@ -536,6 +537,18 @@ class AutoReplyDaemon:
             except Exception:
                 pass
             return
+
+        # Spam/obrolan kosong yang jelas tidak perlu AI/approval. Bukti transfer,
+        # media, dan chat reseller tetap melewati jalur approval seperti biasa.
+        if not (reseller_chat or payment_proof or media or reply_to_bot):
+            spam_code = engine.obvious_spam_reason(question)
+            if spam_code:
+                self.log(f"spam/off-topic dilewati chat={chat_id} reason={spam_code}")
+                try:
+                    self.store.record_event("spam_filtered", chat_id, spam_code, reason_code=spam_code)
+                except Exception:
+                    pass
+                return
 
         catalog_mod.ensure_catalog(self.data_dir)
         catalog = catalog_mod.load_catalog(self.data_dir)
@@ -626,17 +639,25 @@ class AutoReplyDaemon:
             force_reason=force_reason,
             catalog=catalog,
         )
+        reason_code = str(decision.get("reason_code") or decision.get("reason") or "unknown")[:80]
+        reason_detail = str(decision.get("reason_detail") or "")[:300]
         if decision["route"] == "ignore":
             try:
-                self.store.record_event("reply_ignored", chat_id, str(decision.get("reason") or "")[:120])
+                self.store.record_event(
+                    "reply_ignored", chat_id, reason_code,
+                    reason_code=reason_code, reason_detail=reason_detail,
+                )
             except Exception:
                 pass
-            self.log(f"diabaikan (tidak relevan) chat={chat_id} reason={decision.get('reason', '')[:80]}")
+            self.log(f"diabaikan (tidak relevan) chat={chat_id} reason={reason_code}")
             return
         if decision["route"] == "send":
             await self._send_to_chat(chat_id, decision["text"], reply_to=last_mid)
             try:
-                self.store.record_event("auto_send", chat_id, str(decision.get("reason") or "ai_auto")[:120])
+                self.store.record_event(
+                    "auto_send", chat_id, reason_code,
+                    reason_code=reason_code, reason_detail=reason_detail,
+                )
             except Exception:
                 pass
             self.log(f"auto-reply terkirim chat={chat_id} lang={lang} conf={decision.get('confidence', 0):.2f} reply_to={last_mid}")
@@ -644,7 +665,7 @@ class AutoReplyDaemon:
 
         original_text = "\n".join(str(x) for x in (buf.get("raw_texts") or [])) or question
         source_link = approval_mod.build_chat_link(chat_id, last_mid, username=str(buf.get("username") or ""))
-        reason_str = str(decision.get("reason") or "low_confidence")
+        reason_str = reason_code
         draft_text = str(decision.get("text") or "")
         conf = float(decision.get("confidence") or 0.0)
         pending = []
@@ -670,6 +691,8 @@ class AutoReplyDaemon:
                 language=lang,
                 confidence=conf,
                 reason=reason_str,
+                reason_code=reason_code,
+                reason_detail=reason_detail,
                 source_link=source_link,
                 original_text=original_text,
                 msg_ids=",".join(str(x) for x in msg_ids),
@@ -678,16 +701,22 @@ class AutoReplyDaemon:
                 awaiting_edit=0,
                 awaiting_reason=0,
             )
-            if reason_str in _GUARD_REASONS:
+            if reason_code in _GUARD_REASONS:
                 try:
-                    self.store.record_event("guard_hit", chat_id, reason_str[:120])
+                    self.store.record_event(
+                        "guard_hit", chat_id, reason_code,
+                        reason_code=reason_code, reason_detail=reason_detail,
+                    )
                 except Exception:
                     pass
             try:
-                self.store.record_event("approval_update", chat_id, reason_str[:120])
+                self.store.record_event(
+                    "approval_update", chat_id, reason_code,
+                    reason_code=reason_code, reason_detail=reason_detail,
+                )
             except Exception:
                 pass
-            self.log(f"approval diperbarui id={existing['id']} chat={chat_id} reason={reason_str}")
+            self.log(f"approval diperbarui id={existing['id']} chat={chat_id} reason={reason_code}")
             if self.approval_service is not None:
                 refresh = getattr(self.approval_service, "refresh_card", None)
                 try:
@@ -707,18 +736,26 @@ class AutoReplyDaemon:
             language=lang,
             confidence=conf,
             reason=reason_str,
+            reason_code=reason_code,
+            reason_detail=reason_detail,
             source_link=source_link,
             original_text=original_text,
             msg_ids=",".join(str(x) for x in msg_ids),
             reply_to_msg_id=last_mid,
         )
-        if reason_str in _GUARD_REASONS:
+        if reason_code in _GUARD_REASONS:
             try:
-                self.store.record_event("guard_hit", chat_id, reason_str[:120])
+                self.store.record_event(
+                    "guard_hit", chat_id, reason_code,
+                    reason_code=reason_code, reason_detail=reason_detail,
+                )
             except Exception:
                 pass
         try:
-            self.store.record_event("approval_create", chat_id, reason_str[:120])
+            self.store.record_event(
+                "approval_create", chat_id, reason_code,
+                reason_code=reason_code, reason_detail=reason_detail,
+            )
         except Exception:
             pass
         self.log(f"approval dibuat id={record['id']} chat={chat_id} reason={record['reason']}")
@@ -804,6 +841,76 @@ class AutoReplyDaemon:
         )
         return summary
 
+    async def _maybe_state_retention(self, now: float | None = None) -> dict | None:
+        ts = float(now if now is not None else time.time())
+        try:
+            last = float(self.store.get_meta("last_state_retention", "0") or 0)
+        except Exception:
+            last = 0.0
+        interval = max(1.0, float(cfgmod.DAILY_SUMMARY_SEC))
+        if last > 0 and ts - last < interval:
+            return None
+        try:
+            result = self.store.prune_state(
+                events_retention_days=cfgmod.STATE_EVENTS_RETENTION_DAYS,
+                approvals_retention_days=cfgmod.STATE_APPROVALS_RETENTION_DAYS,
+                now=ts,
+            )
+        except Exception as exc:
+            self.log(f"state retention error: {type(exc).__name__}")
+            return None
+        try:
+            self.store.set_meta("last_state_retention", f"{ts:.3f}")
+        except Exception:
+            pass
+        if result.get("events_deleted") or result.get("approvals_deleted"):
+            self.log(
+                f"retention state: events={result.get('events_deleted', 0)} "
+                f"approvals={result.get('approvals_deleted', 0)}"
+            )
+        return result
+
+    async def _maybe_history_retention(self, now: float | None = None) -> dict | None:
+        from . import telegram_userbot as ub
+
+        ts = float(now if now is not None else time.time())
+        try:
+            last = float(self.store.get_meta("last_history_retention", "0") or 0)
+        except Exception:
+            last = 0.0
+        interval = max(1.0, float(cfgmod.DAILY_SUMMARY_SEC))
+        if last > 0 and ts - last < interval:
+            return None
+        db_path = self.data_dir / ub._DB_NAME
+        if not db_path.exists():
+            return None
+        try:
+            result = await asyncio.to_thread(
+                ub.prune_history_db,
+                db_path,
+                cfgmod.HISTORY_RETENTION_DAYS,
+                vacuum=False,
+                dry_run=False,
+                now=ts,
+                backup=True,
+                backup_dir=self.data_dir / "backups",
+                backup_keep=cfgmod.HISTORY_BACKUP_KEEP,
+            )
+        except Exception as exc:
+            self.log(f"history retention error: {type(exc).__name__}: {str(exc)[:120]}")
+            return None
+        try:
+            self.store.set_meta("last_history_retention", f"{ts:.3f}")
+        except Exception:
+            pass
+        if result.get("messages_to_delete") or result.get("qa_pairs_to_delete"):
+            self.log(
+                f"retention history: messages={result.get('messages_to_delete', 0)} "
+                f"qa_pairs={result.get('qa_pairs_to_delete', 0)} "
+                f"size_mb={result.get('size_after', 0) / (1024 * 1024):.1f}"
+            )
+        return result
+
     async def _maintenance_loop(self) -> None:
         while not self.stop_event.is_set():
             try:
@@ -826,6 +933,14 @@ class AutoReplyDaemon:
                 await self._maybe_daily_summary()
             except Exception as exc:
                 self.log(f"daily summary error: {type(exc).__name__}")
+            try:
+                await self._maybe_state_retention()
+            except Exception as exc:
+                self.log(f"state retention loop error: {type(exc).__name__}")
+            try:
+                await self._maybe_history_retention()
+            except Exception as exc:
+                self.log(f"history retention loop error: {type(exc).__name__}")
 
     async def _hourly_learn_loop(self) -> None:
         interval = max(5.0, float(self.learn_interval_sec))

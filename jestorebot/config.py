@@ -34,9 +34,14 @@ OWNER_LEARN_WINDOW_SEC = 900.0
 # Semua approval wajib mendarat di supergroup Reply Bot -1005964588506; kalau Telegram putus
 # sesaat, sendMessage diulang dengan jeda ini sebelum dicoba lagi di poll/resend.
 APPROVAL_SEND_RETRY_DELAYS = (0.5, 1.5, 3.0)
+APPROVAL_CALLBACK_RETRY_DELAYS = (0.4, 1.0)
 CONFIDENCE_THRESHOLD = 0.72
 MAX_REPLY_CHARS = 900
 MAX_APPROVAL_DRAFT_CHARS = 2500
+STATE_EVENTS_RETENTION_DAYS = 30.0
+STATE_APPROVALS_RETENTION_DAYS = 90.0
+HISTORY_RETENTION_DAYS = 30.0
+HISTORY_BACKUP_KEEP = 3
 
 AI_PORT = int(os.getenv("JESTORE_AI_PORT", "28995"))
 AI_HOST = "127.0.0.1"

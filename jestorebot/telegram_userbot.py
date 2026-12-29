@@ -1197,6 +1197,55 @@ def learn_from_db(
     return profile
 
 
+def backup_history_db(
+    db_path: Path | str,
+    *,
+    backup_dir: Path | str | None = None,
+    keep: int = 3,
+    now: float | None = None,
+    prefix: str = "history",
+) -> dict:
+    """Salin history.sqlite3 secara konsisten (SQLite backup API) + rotasi backup lama."""
+    path = Path(db_path)
+    if not path.exists():
+        return {"backup": "", "created": False, "size": 0, "rotated": []}
+    bdir = Path(backup_dir) if backup_dir is not None else path.parent / "backups"
+    bdir.mkdir(parents=True, exist_ok=True)
+    ts = int(float(now if now is not None else time.time()))
+    stamp = datetime.fromtimestamp(ts, timezone.utc).strftime("%Y%m%d-%H%M%S")
+    dest = bdir / f"{prefix}-{stamp}.sqlite3"
+    suffix = 1
+    while dest.exists():
+        suffix += 1
+        dest = bdir / f"{prefix}-{stamp}-{suffix}.sqlite3"
+    src = sqlite3.connect(str(path), timeout=30)
+    dst = sqlite3.connect(str(dest))
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    files = sorted(
+        bdir.glob(f"{prefix}-*.sqlite3"),
+        key=lambda p: (p.stat().st_mtime, p.name),
+    )
+    rotated: list[str] = []
+    keep_n = max(1, int(keep))
+    while len(files) > keep_n:
+        old = files.pop(0)
+        try:
+            old.unlink()
+            rotated.append(str(old))
+        except OSError:
+            pass
+    return {
+        "backup": str(dest),
+        "created": True,
+        "size": dest.stat().st_size if dest.exists() else 0,
+        "rotated": rotated,
+    }
+
+
 def prune_history_db(
     db_path: Path | str,
     retain_days: float = 30.0,
@@ -1204,8 +1253,11 @@ def prune_history_db(
     vacuum: bool = False,
     dry_run: bool = False,
     now: float | None = None,
+    backup: bool = True,
+    backup_dir: Path | str | None = None,
+    backup_keep: int = 3,
 ) -> dict:
-    """Buang riwayat lama + qa_pairs yatim. Default dry-run-friendly dan tidak memanggil VACUUM."""
+    """Buang riwayat lama + qa_pairs yatim; backup dulu sebelum menghapus."""
     path = Path(db_path)
     result = {
         "db": str(path),
@@ -1217,6 +1269,8 @@ def prune_history_db(
         "dry_run": bool(dry_run),
         "size_before": path.stat().st_size if path.exists() else 0,
         "size_after": path.stat().st_size if path.exists() else 0,
+        "backup": "",
+        "backup_rotated": [],
     }
     if not path.exists():
         return result
@@ -1228,7 +1282,17 @@ def prune_history_db(
         qa_count = int(conn.execute("SELECT COUNT(*) FROM qa_pairs WHERE answer_date < ?", (cutoff,)).fetchone()[0] or 0)
         result["messages_to_delete"] = msg_count
         result["qa_pairs_to_delete"] = qa_count
-        if not dry_run and (msg_count or qa_count):
+    finally:
+        conn.close()
+    if not dry_run and (msg_count or qa_count):
+        if backup:
+            info = backup_history_db(
+                path, backup_dir=backup_dir, keep=backup_keep, now=now
+            )
+            result["backup"] = info.get("backup", "")
+            result["backup_rotated"] = info.get("rotated", [])
+        conn = connect_db(path)
+        try:
             with conn:
                 conn.execute("DELETE FROM qa_pairs WHERE answer_date < ?", (cutoff,))
                 conn.execute("DELETE FROM messages WHERE date < ?", (cutoff,))
@@ -1238,11 +1302,10 @@ def prune_history_db(
                 conn.execute("VACUUM")
                 conn.isolation_level = ""
                 result["vacuumed"] = True
-    finally:
-        conn.close()
+        finally:
+            conn.close()
     result["size_after"] = path.stat().st_size
     return result
-
 
 def suggest_from_db(db_path: Path | str, query: str, limit: int = 5) -> list[dict]:
     conn = connect_db(db_path)
