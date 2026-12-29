@@ -31,6 +31,17 @@ class EngineAndFaqTests(unittest.TestCase):
         self.assertIn("120.000 IDR", text)
         self.assertIn("300.000 IDR", text)
 
+    def test_private_prompt_requires_reply_or_approval(self):
+        text = engine.build_system_prompt("id", "", is_private=True)
+        self.assertIn("PRIVATE CHAT 1-on-1", text)
+        self.assertIn("WAJIB set should_reply=true", text)
+        self.assertNotIn("Kalau ragu apakah relevan, pilih should_reply=false", text)
+
+    def test_group_prompt_keeps_banter_ignored(self):
+        text = engine.build_system_prompt("id", "", is_private=False)
+        self.assertIn("Ini GRUP", text)
+        self.assertIn("Kalau ragu di grup", text)
+
     def test_faq_match_price_demo_warranty_own_script_error_payment(self):
         self.assertEqual(faq.match_faq("kak website nya berapa harga nya?"), "website_price")
         self.assertEqual(faq.match_faq("1d 1user"), "proxy_price")
@@ -532,6 +543,7 @@ class DaemonTests(unittest.TestCase):
         self.assertEqual(len(self.ai.prompts), 1)
         self.assertIn("40.000 IDR", self.ai.prompts[0])
         self.assertIn("demo.jestore.web.id", self.ai.prompts[0])
+        self.assertIn("PRIVATE CHAT 1-on-1", self.ai.prompts[0])
 
     def test_debounce_merges_consecutive_messages(self):
         async def scenario():
@@ -562,6 +574,7 @@ class DaemonTests(unittest.TestCase):
         asyncio.run(scenario())
         self.assertEqual(self.client.sent, [(-1003876421426, "siap kak")])
         self.assertEqual(self.client.replies[-1], (-1003876421426, 1))
+        self.assertIn("Ini GRUP", self.ai.prompts[0])
 
     def test_disapprove_pauses_until_timeout_then_resumes(self):
         async def scenario():

@@ -175,7 +175,7 @@ class AutoReplyDaemon:
         question = str(approval.get("question") or "").strip()
         lang = str(approval.get("language") or "id")
         memory = self._read_memory()
-        base = engine.build_system_prompt(lang, memory)
+        base = engine.build_system_prompt(lang, memory, is_private=bool(int(approval.get("chat_id") or 0) > 0))
         user = (
             f"Chat: {approval.get('chat_title') or approval.get('chat_id')}\n"
             f"Pesan customer:\n{question}\n\n"
@@ -207,7 +207,7 @@ class AutoReplyDaemon:
         reason = str(approval.get("reason") or "").strip()
         lang = str(approval.get("language") or "id")
         memory = self._read_memory()
-        base = engine.build_system_prompt(lang, memory)
+        base = engine.build_system_prompt(lang, memory, is_private=bool(int(approval.get("chat_id") or 0) > 0))
         user = (
             f"Chat: {approval.get('chat_title') or approval.get('chat_id')}\n"
             f"Pesan customer:\n{question}\n"
@@ -409,7 +409,7 @@ class AutoReplyDaemon:
         owner_examples = self.store.similar_owner_examples(audience, question, limit=6, chat_id=chat_id) if not reseller_chat else None
         catalog_mod.ensure_catalog(self.data_dir)
         catalog = catalog_mod.load_catalog(self.data_dir)
-        system = engine.build_system_prompt(lang, memory, catalog=catalog)
+        system = engine.build_system_prompt(lang, memory, catalog=catalog, is_private=(chat_id > 0))
         user = engine.build_user_prompt(
             question, lang=lang, context_lines=context, chat_title=title, corrections=corrections,
             reason_corrections=reason_corrections,

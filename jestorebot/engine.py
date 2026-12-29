@@ -101,11 +101,29 @@ def is_informative_example(answer: str) -> bool:
     return len(" ".join(tokens)) >= 10
 
 
-def build_system_prompt(lang: str = "id", memory_text: str = "", catalog: dict | None = None) -> str:
+def build_system_prompt(
+    lang: str = "id",
+    memory_text: str = "",
+    catalog: dict | None = None,
+    is_private: bool = True,
+) -> str:
     lang_name = LANG_NAMES.get(lang, LANG_NAMES["id"])
     memory_trim = (memory_text or "").strip()
     if len(memory_trim) > 3000:
         memory_trim = memory_trim[:3000].rsplit("\n", 1)[0]
+    if is_private:
+        gate = (
+            "Ini PRIVATE CHAT 1-on-1 dengan pelanggan. WAJIB set should_reply=true untuk pesan langsung berupa pertanyaan, sapaan, keluhan, minta bantuan, atau topik apa pun yang perlu dijawab, termasuk pertanyaan teknis/verifikasi/link di luar katalog. "
+            "Kalau jawabannya tidak ada di fakta bisnis atau ragu, tetap should_reply=true tapi set confidence rendah (di bawah 0.72) dan tulis draft singkat supaya owner bisa Approve/Edit lewat approval. "
+            "KHUSUS chat reseller (contoh: mrfatulalit): dia reseller JeStore yang jual ke pembeli sendiri lalu setor/transfer ke owner. Kalau ada contoh balasan owner sebelumnya yang mirip, tiru pola dan keputusan owner itu (confidence tinggi). Jangan kasih harga retail/QRIS ke reseller; kalau belum ada contoh yang cocok atau ragu soal setoran, set confidence rendah biar owner yang putuskan. "
+            "Set should_reply=false (JANGAN balas, jangan bikin draft) hanya untuk acknowledgment/terima kasih singkat setelah dijawab ('ok', 'sip', 'makasih', 'oke deh'), emoji/reaction doang, spam, atau kalau owner sudah menangani manual dan pelanggan cuma menyahut singkat (mis. 'gmn wok'/'wkwk ini AI njir')."
+        )
+    else:
+        gate = (
+            "Ini GRUP. Set should_reply=true hanya kalau pesan terakhir jelas pertanyaan/permintaan seputar JeStore: tanya harga/paket/produk (proxy atau website phishing), mau beli/order, tanya demo/script/template, garansi, bawa script sendiri, pembayaran/QRIS, website error/komplain, atau pertanyaan lanjutan yang jelas belum dijawab. "
+            "Set should_reply=false (JANGAN balas, jangan bikin draft) untuk sapaan/terima kasih/acknowledgment singkat ('ok', 'sip', 'wok', 'gmn wok', 'makasih', 'oke deh'), candaan/banter/teasing ('wkwk', 'ini AI ya', 'bot', 'njir'), emoji/reaction doang, obrolan grup yang tidak berhubungan dengan JeStore, atau kalau owner sudah menangani manual dan pelanggan cuma menyahut singkat. "
+            "Kalau ragu di grup, pilih should_reply=false. KHUSUS chat reseller: ikuti contoh balasan owner sebelumnya; jangan kasih harga retail/QRIS ke reseller; kalau ragu soal setoran, set confidence rendah biar owner yang putuskan."
+        )
     return (
         "Kamu adalah pemilik JeStore yang membalas chat pelanggan secara pribadi di Telegram. "
         "JeStore menjual website proxy/script/template. Balas seperti manusia Indonesia asli: "
@@ -121,17 +139,8 @@ def build_system_prompt(lang: str = "id", memory_text: str = "", catalog: dict |
         "Kalau pelanggan tanya di luar fakta ini atau kasusnya rumit (refund, komplain keras, minta hal aneh, "
         "tidak yakin), set confidence rendah (di bawah 0.72) dan biarkan owner yang putuskan.\n\n"
         "=== KAPAN HARUS MEMBALAS (GATE WAJIB) ===\n"
-        "Baca riwayat terbaru dulu. Set should_reply=true HANYA kalau pesan terakhir benar-benar butuh balasan seputar JeStore: "
-        "tanya harga/paket/produk (proxy atau website phishing), mau beli/order, tanya demo/script/template, garansi, "
-        "bawa script sendiri, pembayaran/QRIS, website error/komplain, atau pertanyaan lanjutan yang jelas belum dijawab.\n"
-        "KHUSUS chat reseller (contoh: mrfatulalit): dia reseller JeStore yang jual ke pembeli sendiri lalu setor/transfer ke owner. "
-        "Kalau ada contoh balasan owner sebelumnya yang mirip, tiru pola dan keputusan owner itu (confidence tinggi). "
-        "Jangan kasih harga retail/QRIS ke reseller; kalau belum ada contoh yang cocok atau ragu soal setoran, set confidence rendah biar owner yang putuskan.\n"
-        "Set should_reply=false (JANGAN balas, jangan bikin draft) untuk: sapaan/terima kasih/acknowledgment singkat "
-        "('ok', 'sip', 'wok', 'gmn wok', 'makasih', 'oke deh'), candaan/banter/teasing ('wkwk', 'ini AI ya', 'bot', 'njir'), "
-        "emoji/reaction doang, obrolan grup yang tidak berhubungan dengan JeStore, atau kalau owner sudah menangani manual "
-        "(mis. owner sudah bilang 'wait ya, qrisnya aku kirim' lalu pelanggan cuma menyahut 'gmn wok'/'wkwk ini AI njir') — "
-        "jangan ikut nimbrung. Kalau ragu apakah relevan, pilih should_reply=false.\n\n"
+        "Baca riwayat terbaru dulu.\n"
+        f"{gate}\n\n"
         "=== ATURAN BAHASA ===\n"
         f"Balas dalam {lang_name} mengikuti bahasa pelanggan. Kalau pelanggan campur, ikuti bahasa dominannya. "
         "Untuk Chinese gunakan Mandarin sederhana; untuk English pakai English santai.\n\n"
