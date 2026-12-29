@@ -1092,6 +1092,24 @@ class QualityGuardTests(unittest.TestCase):
         self.assertNotIn("memek", mem)
         self.assertNotIn("081217438920", mem)
 
+    def test_memory_render_drops_pii_and_profanity_tokens(self):
+        from jestorebot import telegram_userbot as ub
+        md = ub.render_memory_markdown({
+            "counts": {},
+            "window_hours": 24,
+            "style": {
+                "common_short_replies": [["081217438920 dana", 9], ["ok", 8]],
+                "top_phrases": [["ngelooping memek", 7], ["proxy aman", 5]],
+            },
+            "examples": [],
+            "faq": [],
+            "knowledge": {"topics": [], "announcements": [], "price_facts": []},
+        })
+        self.assertNotIn("081217438920", md)
+        self.assertNotIn("memek", md)
+        self.assertIn("`ok`", md)
+        self.assertIn("`proxy aman`", md)
+
     def test_prompt_has_anti_hallucination_rules(self):
         prompt = engine.build_system_prompt("id", "", is_private=True)
         self.assertIn("ANTI-HALU", prompt)

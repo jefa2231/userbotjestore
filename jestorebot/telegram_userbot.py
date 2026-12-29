@@ -831,6 +831,8 @@ def _build_profile(conn: sqlite3.Connection, pairs: list[dict], window_hours: fl
     trigrams: Counter = Counter()
 
     for text in owner_texts:
+        if _PROFANITY.search(text) or _has_payment_pii(text):
+            continue
         raw_tokens.extend(re.findall(r"[a-z]+", text.lower()))
         first_alpha = re.search(r"[A-Za-z]", text)
         if first_alpha and first_alpha.group(0).islower():
@@ -1023,14 +1025,20 @@ def render_memory_markdown(profile: dict) -> str:
         ),
         f"- Median jeda balas: {_format_latency(int(style.get('median_reply_latency_sec', 0)))}.",
     ]
-    short_replies = style.get("common_short_replies", [])
+    short_replies = [
+        (w, n) for w, n in style.get("common_short_replies", [])
+        if not _PROFANITY.search(str(w)) and not _has_payment_pii(str(w))
+    ]
     if short_replies:
         lines.append(
             "- Balasan pendek yang sering dipakai: "
             + ", ".join(f"`{_one_line(w, 30)}`" for w, _ in short_replies[:8])
             + "."
         )
-    phrases = style.get("top_phrases", [])
+    phrases = [
+        (p, n) for p, n in style.get("top_phrases", [])
+        if not _PROFANITY.search(str(p)) and not _has_payment_pii(str(p))
+    ]
     if phrases:
         lines.append(
             "- Frasa yang sering muncul: "
@@ -1134,7 +1142,12 @@ def learn_from_db(
 
     mem = Path(memory_path)
     mem.parent.mkdir(parents=True, exist_ok=True)
-    mem.write_text(render_memory_markdown(profile), encoding="utf-8")
+    from . import engine as engine_mod
+
+    mem.write_text(
+        engine_mod.sanitize_memory(render_memory_markdown(profile)),
+        encoding="utf-8",
+    )
 
     prof_path = Path(profile_path)
     prof_path.parent.mkdir(parents=True, exist_ok=True)
