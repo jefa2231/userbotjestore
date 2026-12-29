@@ -611,14 +611,17 @@ class AutoReplyDaemon:
         history_db = self.data_dir / "history.sqlite3"
         if not history_db.exists():
             return 0
-        allowed: set[int] = set(cfgmod.ALLOWED_GROUP_IDS) | set(cfgmod.RESELLER_CHAT_IDS)
+        # Hanya chat pribadi (cid > 0) + reseller; grup berisi obrolan bebas dan
+        # kartu approval bot yang tidak layak jadi contoh balasan produk.
+        allowed: set[int] = set(cfgmod.RESELLER_CHAT_IDS)
         try:
             import sqlite3 as _sq
             src = _sq.connect(str(history_db), timeout=10)
             try:
                 for (cid,) in src.execute("SELECT DISTINCT chat_id FROM chats").fetchall():
-                    if int(cid) != 0:
-                        allowed.add(int(cid))
+                    cid_int = int(cid or 0)
+                    if cid_int > 0:
+                        allowed.add(cid_int)
             finally:
                 src.close()
         except Exception:
