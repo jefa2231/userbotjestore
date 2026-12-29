@@ -1248,6 +1248,25 @@ class Round2Tests(unittest.TestCase):
         self.assertEqual(rec["original_text"], "ini bukti transfer ya kak")
         self.assertEqual(rec["reason"], "payment_proof_owner_check")
 
+    def test_sticker_is_not_payment_proof_even_when_document_is_present(self):
+        # Telethon exposes a sticker's Document through .document as well.
+        self._send_sync([FakeEvent(555, "", sticker=object(), document=object(), msg_id=11)])
+        self.assertEqual(self.ai.prompts, [])
+        self.assertEqual(self.client.sent, [])
+        self.assertEqual(self.store.list_approvals(), [])
+        self.assertEqual(self.daemon._media_kind(FakeEvent(555, "", sticker=object(), document=object())), "sticker")
+
+    def test_voice_and_video_do_not_force_payment_proof_approval(self):
+        self._send_sync([
+            FakeEvent(555, "", voice=object(), msg_id=12),
+            FakeEvent(555, "", video=object(), msg_id=13),
+            FakeEvent(555, "", video_note=object(), msg_id=14),
+            FakeEvent(555, "", audio=object(), msg_id=15),
+        ])
+        self.assertEqual(self.ai.prompts, [])
+        self.assertEqual(self.client.sent, [])
+        self.assertEqual(self.store.list_approvals(), [])
+
     def test_owner_outgoing_media_ignored(self):
         self._send_sync([FakeEvent(555, "", out=True, photo=object(), msg_id=9)])
         self.assertEqual(self.store.list_approvals(), [])

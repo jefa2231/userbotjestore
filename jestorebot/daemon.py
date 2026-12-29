@@ -288,21 +288,19 @@ class AutoReplyDaemon:
 
     @staticmethod
     def _media_kind(event, msg_obj=None) -> str:
-        objs = [event]
-        if msg_obj is not None:
-            objs.append(msg_obj)
-        for obj in objs:
-            if obj is None:
-                continue
-            if getattr(obj, "document", None):
-                return "document"
-            if getattr(obj, "photo", None):
-                return "photo"
-            for attr in ("voice", "video", "video_note", "audio", "sticker"):
-                if getattr(obj, attr, None):
-                    return attr
-            if getattr(obj, "media", None):
-                return "media"
+        objs = [obj for obj in (event, msg_obj) if obj is not None]
+        if not objs:
+            return ""
+        # Telethon mengekspos stiker sebagai document juga, jadi cek sticker
+        # sebelum document supaya stiker tidak dianggap bukti transfer.
+        for attr in ("sticker", "photo", "document"):
+            if any(getattr(obj, attr, None) for obj in objs):
+                return attr
+        for attr in ("voice", "video_note", "video", "audio"):
+            if any(getattr(obj, attr, None) for obj in objs):
+                return attr
+        if any(getattr(obj, "media", None) for obj in objs):
+            return "media"
         return ""
 
     @staticmethod
@@ -364,8 +362,8 @@ class AutoReplyDaemon:
         if msg_id and not self.store.mark_processed(chat_id, msg_id, now):
             return
 
-        if not text and has_media:
-            text = "[media/bukti transfer]" if media_kind in ("photo", "document") else "[media]"
+        if not text and has_media and media_kind in ("photo", "document"):
+            text = "[media/bukti transfer]"
             raw = text
 
         chat = None
@@ -388,7 +386,9 @@ class AutoReplyDaemon:
         buf["username"] = str(getattr(chat, "username", "") or "")
         if has_media:
             buf["media"] = True
-            buf["media_kind"] = media_kind
+            prev_kind = str(buf.get("media_kind") or "")
+            if prev_kind not in ("photo", "document"):
+                buf["media_kind"] = media_kind
         reply_to_id = self._reply_target_id(event)
         if reply_to_id:
             buf["reply_to_msg_id"] = reply_to_id
@@ -517,8 +517,8 @@ class AutoReplyDaemon:
         if not texts:
             return
         question = "\n".join(texts).strip()
-        media = bool(buf.get("media"))
         media_kind = str(buf.get("media_kind") or "")
+        media = bool(buf.get("media")) and media_kind in ("photo", "document")
         proof_text = "" if (media and question.strip() == "[media/bukti transfer]") else question
         payment_proof = engine.is_payment_proof(proof_text)
         title = str(buf.get("title") or chat_id)
