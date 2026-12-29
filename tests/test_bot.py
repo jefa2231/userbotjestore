@@ -892,6 +892,14 @@ class DaemonTests(unittest.TestCase):
 
 
 class AIConfigTests(unittest.TestCase):
+    def test_ai_default_model_is_deepseek_v41_without_fallback_models(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ai = OpenCodeAI(tmp, port=28996)
+            self.assertEqual(ai.model, cfg.AI_MODEL)
+            self.assertEqual(ai.model, "deepseek-v4.1-flash-free")
+            self.assertEqual(ai.models, [ai.model])
+            self.assertEqual(cfg.AI_FALLBACK_MODELS, "")
+
     def test_ai_client_reads_isolated_config_without_printing_password(self):
         with tempfile.TemporaryDirectory() as tmp:
             ai = OpenCodeAI(tmp, port=28996)

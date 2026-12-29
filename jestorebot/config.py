@@ -38,12 +38,10 @@ MAX_APPROVAL_DRAFT_CHARS = 2500
 AI_PORT = int(os.getenv("JESTORE_AI_PORT", "28995"))
 AI_HOST = "127.0.0.1"
 AI_MODEL = os.getenv("JESTORE_AI_MODEL", "deepseek-v4.1-flash-free")
-# Model gratis cadangan saat model utama kena limit 503 / gangguan.
-AI_FALLBACK_MODELS = os.getenv(
-    "JESTORE_AI_FALLBACK_MODELS",
-    "muse-ember-1.1-free,hy4-flash-free,mimo-v2.6-flash-free,flint-v1.1-free,"
-    "nemotron-3.5-lightning-free,nemotron-3.5-super-vl-free,iceman-free,big-pickle",
-)
+# Selalu pakai model utama (DeepSeek v4.1). Fallback model lain nonaktif
+# secara default; isi env JESTORE_AI_FALLBACK_MODELS hanya kalau memang mau
+# pindah model saat model utama kena limit.
+AI_FALLBACK_MODELS = os.getenv("JESTORE_AI_FALLBACK_MODELS", "")
 AI_PROVIDER = "opencode"
 AI_TIMEOUT_SEC = 120
 # Saat model utama kena limit gratis, tunggu dan ulangi model yang sama dulu
