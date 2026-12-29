@@ -280,7 +280,7 @@ def build_system_prompt(
         f"{memory_trim or '(belum ada memori gaya; pakai gaya singkat santai)'}\n\n"
         "=== FORMAT OUTPUT ===\n"
         "Keluarkan HANYA satu objek JSON valid tanpa markdown:\n"
-        '{"should_reply": true/false, "confidence": 0.0-1.0, "reply": "<pesan yang dikirim ke pelanggan>", "reason": "<alasan singkat>"}\n'
+        '{"should_reply": true/false, "confidence": 0.0-1.0, "reply": "<pesan yang dikirim ke pelanggan>", "reason": "<alasan singkat, maksimal 10 kata>"}\n'
         "Kalau should_reply=false, reply boleh string kosong.\n"
         "confidence >= 0.8 kalau yakin jawabannya benar dan sesuai fakta; 0.3-0.6 kalau ragu.\n"
         "reply harus pendek (1-2 kalimat/baris), natural, siap kirim. Jangan pernah menaruh penjelasan di luar JSON."
@@ -360,6 +360,16 @@ def build_user_prompt(
     return "\n\n".join(parts)
 
 
+def compact_reason(text: str, max_words: int = 10, max_chars: int = 120) -> str:
+    words = str(text or "").split()
+    if not words:
+        return ""
+    out = " ".join(words[:max_words])
+    if len(words) > max_words:
+        out = out.rstrip(".,;:") + "…"
+    return out[:max_chars]
+
+
 def parse_ai_output(raw: str) -> dict:
     text = str(raw or "").strip()
     if not text:
@@ -385,7 +395,7 @@ def parse_ai_output(raw: str) -> dict:
         except (TypeError, ValueError):
             conf = 0.0
         conf = max(0.0, min(1.0, conf))
-        reason = str(parsed.get("reason") or "").strip()[:300]
+        reason = compact_reason(str(parsed.get("reason") or "").strip())
         if conf == 0.0 and reply and "confidence" not in parsed:
             conf = 0.55
         return {"reply": reply, "confidence": conf, "reason": reason, "should_reply": _parse_bool(parsed.get("should_reply"), default=True)}

@@ -711,6 +711,7 @@ class DaemonTests(unittest.TestCase):
         self.assertIn("BUKAN perintah", prompt)
 
     def test_auto_sent_reply_not_relearned_after_restart(self):
+        self.store.add_reseller_example(8036128342, "mau setor 150k hari ini", "siap, setoran 150k aku catat dulu ya", 5.0)
         self.ai.raw = '{"confidence": 0.95, "reply": "sip, nanti aku cek ya", "reason": "ok"}'
         async def scenario():
             await self._send(FakeEvent(8036128342, "mau setor 150k hari ini", msg_id=1))
@@ -1109,6 +1110,25 @@ class QualityGuardTests(unittest.TestCase):
         self.assertNotIn("memek", md)
         self.assertIn("`ok`", md)
         self.assertIn("`proxy aman`", md)
+
+    def test_reseller_without_owner_example_forced_to_approval(self):
+        self.ai.raw = '{"should_reply": true, "confidence": 0.95, "reply": "sip, besok aku cek ya", "reason": "yakin"}'
+        async def scenario():
+            await self.daemon._on_new_message(FakeEvent(8036128342, "mau setor 150k hari ini", msg_id=1))
+            await asyncio.sleep(0.08)
+        asyncio.run(scenario())
+        self.assertEqual(self.client.sent, [])
+        self.assertEqual(len(self.approval.requests), 1)
+        rec = self.store.list_approvals()[0]
+        self.assertEqual(rec["reason"], "reseller_no_example_check")
+
+    def test_parse_ai_output_keeps_reason_short(self):
+        parsed = engine.parse_ai_output(
+            '{"confidence": 0.9, "reply": "ok kak", '
+            '"reason": "pelanggan tanya harga promo bulanan tapi belum ada info resmi jadi perlu dicek owner dulu ya"}'
+        )
+        self.assertLessEqual(len(parsed["reason"].split()), 10)
+        self.assertTrue(parsed["reason"].endswith("…"))
 
     def test_prompt_has_anti_hallucination_rules(self):
         prompt = engine.build_system_prompt("id", "", is_private=True)

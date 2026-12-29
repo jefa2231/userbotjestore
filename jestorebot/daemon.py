@@ -418,6 +418,7 @@ class AutoReplyDaemon:
         corrections = self.store.recent_corrections(20)
         reason_corrections = self.store.recent_reason_corrections(12)
         reseller_examples = self.store.similar_reseller_examples(question, limit=8) if reseller_chat else None
+        reseller_no_example = bool(reseller_chat and not reseller_examples)
         audience = "reseller" if reseller_chat else ("group" if chat_id < 0 else "retail")
         owner_examples = self.store.similar_owner_examples(audience, question, limit=6, chat_id=chat_id) if not reseller_chat else None
         catalog_mod.ensure_catalog(self.data_dir)
@@ -452,14 +453,18 @@ class AutoReplyDaemon:
 
         msg_ids = [int(x) for x in (buf.get("ids") or []) if x]
         last_mid = msg_ids[-1] if msg_ids else None
+        force_reseller = bool(reseller_no_example and draft.get("should_reply") is not False)
         decision = engine.route_draft(
             draft,
             faq_key=faq_key,
             threshold=self.confidence_threshold,
             max_chars=cfgmod.MAX_REPLY_CHARS,
             ai_error=ai_error,
-            force_approval=payment_proof,
-            force_reason="payment_proof_owner_check" if payment_proof else None,
+            force_approval=payment_proof or force_reseller,
+            force_reason=(
+                "payment_proof_owner_check" if payment_proof
+                else ("reseller_no_example_check" if force_reseller else None)
+            ),
             catalog=catalog,
         )
         if decision["route"] == "ignore":
