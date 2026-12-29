@@ -74,6 +74,21 @@ def load_catalog(data_dir=None) -> dict:
     return default_catalog()
 
 
+def price_values(catalog: dict | None = None) -> frozenset[int]:
+    """Semua angka harga resmi dari katalog (untuk guard anti-harga karangan)."""
+    cat = catalog or default_catalog()
+    values: set[int] = set()
+    for prod in (cat.get("products") or {}).values():
+        if not isinstance(prod, dict):
+            continue
+        for row in prod.get("prices") or []:
+            try:
+                values.add(int(row.get("price")))
+            except (TypeError, ValueError, AttributeError):
+                continue
+    return frozenset(values)
+
+
 def facts_block(catalog: dict | None = None) -> str:
     cat = catalog or default_catalog()
     lines: list[str] = []

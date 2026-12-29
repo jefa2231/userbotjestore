@@ -175,7 +175,10 @@ class AutoReplyDaemon:
         question = str(approval.get("question") or "").strip()
         lang = str(approval.get("language") or "id")
         memory = self._read_memory()
-        base = engine.build_system_prompt(lang, memory, is_private=bool(int(approval.get("chat_id") or 0) > 0))
+        catalog = catalog_mod.load_catalog(self.data_dir)
+        base = engine.build_system_prompt(
+            lang, memory, catalog=catalog, is_private=bool(int(approval.get("chat_id") or 0) > 0)
+        )
         user = (
             f"Chat: {approval.get('chat_title') or approval.get('chat_id')}\n"
             f"Pesan customer:\n{question}\n\n"
@@ -193,6 +196,9 @@ class AutoReplyDaemon:
         reply = engine.clean_reply(str(parsed.get("reply") or ""))
         if not reply:
             raise RuntimeError("AI mengembalikan balasan kosong")
+        if not engine.owner_facts_preserved(owner_text, reply):
+            self.log("rewrite koreksi owner mengubah angka/link; pakai teks owner asli")
+            return engine.clean_reply(owner_text)
         return reply
 
     async def _suggest_reply_for_approval(self, approval: dict) -> str:
@@ -207,7 +213,10 @@ class AutoReplyDaemon:
         reason = str(approval.get("reason") or "").strip()
         lang = str(approval.get("language") or "id")
         memory = self._read_memory()
-        base = engine.build_system_prompt(lang, memory, is_private=bool(int(approval.get("chat_id") or 0) > 0))
+        catalog = catalog_mod.load_catalog(self.data_dir)
+        base = engine.build_system_prompt(
+            lang, memory, catalog=catalog, is_private=bool(int(approval.get("chat_id") or 0) > 0)
+        )
         user = (
             f"Chat: {approval.get('chat_title') or approval.get('chat_id')}\n"
             f"Pesan customer:\n{question}\n"
@@ -228,6 +237,9 @@ class AutoReplyDaemon:
         reply = engine.clean_reply(str(parsed.get("reply") or ""))
         if not reply:
             raise RuntimeError("AI mengembalikan saran kosong")
+        guard = engine.reply_guard_reason(reply, catalog_mod.price_values(catalog))
+        if guard:
+            raise RuntimeError(f"saran ditolak guard: {guard}")
         return reply
 
     async def shutdown(self) -> None:
@@ -448,6 +460,7 @@ class AutoReplyDaemon:
             ai_error=ai_error,
             force_approval=payment_proof,
             force_reason="payment_proof_owner_check" if payment_proof else None,
+            catalog=catalog,
         )
         if decision["route"] == "ignore":
             self.log(f"diabaikan (tidak relevan) chat={chat_id} reason={decision.get('reason', '')[:80]}")
@@ -511,9 +524,10 @@ class AutoReplyDaemon:
 
     def _read_memory(self) -> str:
         try:
-            return self.memory_path.read_text(encoding="utf-8", errors="ignore")
+            raw = self.memory_path.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             return ""
+        return engine.sanitize_memory(raw)
 
     # --- periodic tasks ---------------------------------------------------
     async def _heartbeat_loop(self) -> None:

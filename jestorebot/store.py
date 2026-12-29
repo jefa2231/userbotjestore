@@ -23,6 +23,44 @@ def _now(now: float | None) -> float:
     return float(now if now is not None else time.time())
 
 
+_EXAMPLE_STOPWORDS = frozenset(
+    "yang dan di ke dari untuk ini itu sudah belum bisa tidak iya ya kak min dong sih aja saja "
+    "kalau kalo sama tapi terus lagi udah udh banget biar apa gimana gimana kenapa kapan dimana "
+    "berapa the and is are to of for with you this that have not can will do does how much "
+    "aku saya mau ada nya nih dong deh ok oke sip makasih thanks halo hi p bg bang bro kk "
+    "kakak ga gak gk wok wkwk njir mas test tes".split()
+)
+
+
+def _example_match_score(query: str, candidate: str) -> float:
+    """Skor kecocokan contoh: wajib ada kata isi yang sama, bukan cuma mirip awalan."""
+    import difflib
+    q = " ".join(str(query or "").lower().split())
+    c = " ".join(str(candidate or "").lower().split())
+    if not q or not c:
+        return 0.0
+    def content_tokens(text: str) -> set[str]:
+        toks = set(__import__("re").findall(r"[0-9a-z]+", text))
+        return {
+            t for t in toks
+            if t not in _EXAMPLE_STOPWORDS and not t.isdigit() and len(t) >= 3
+            or (t.isdigit() and len(t) >= 3 and t not in _EXAMPLE_STOPWORDS)
+        }
+
+    content_q = content_tokens(q)
+    content_c = content_tokens(c)
+    seq = difflib.SequenceMatcher(None, q, c).ratio()
+    if not content_q or not content_c:
+        return seq if seq >= 0.9 else 0.0
+    shared = content_q & content_c
+    if not shared:
+        return seq if seq >= 0.92 else 0.0
+    overlap = len(shared) / max(1, len(content_q | content_c))
+    if overlap < 0.5:
+        return 0.0
+    return max(overlap, seq if seq >= 0.6 else 0.0)
+
+
 class StateStore:
     def __init__(self, db_path: Path | str):
         self.db_path = Path(db_path)
@@ -413,7 +451,6 @@ class StateStore:
                 conn.close()
 
     def similar_owner_examples(self, audience: str, query: str, limit: int = 6, chat_id: int | None = None) -> list[dict]:
-        import difflib
         q = " ".join(str(query or "").lower().split())
         if not q:
             return []
@@ -427,19 +464,15 @@ class StateStore:
             finally:
                 conn.close()
         scored = []
-        q_words = set(q.split())
         target_chat = int(chat_id) if chat_id is not None else None
         for row in rows:
             candidate = " ".join(str(row["question"] or "").lower().split())
             if not candidate or not engine.is_informative_example(str(row["answer"] or "")):
                 continue
-            ratio = difflib.SequenceMatcher(None, q, candidate).ratio()
-            c_words = set(candidate.split())
-            if q_words and c_words:
-                ratio = max(ratio, len(q_words & c_words) / max(1, len(q_words | c_words)))
+            ratio = _example_match_score(q, candidate)
             if target_chat is not None and int(row["chat_id"] or 0) == target_chat:
                 ratio += 0.08  # utamakan contoh dari chat yang sama
-            if ratio >= 0.34:
+            if ratio >= 0.42:
                 scored.append((ratio, dict(row)))
         scored.sort(key=lambda x: x[0], reverse=True)
         return [r for _, r in scored[: max(1, int(limit))]]
@@ -543,6 +576,7 @@ class StateStore:
                                 for acid, atext, ats in auto_by_text
                             )
                         if is_auto:
+                            pending = []
                             continue
                         if pending:
                             question = "\n".join(pending[-3:]).strip()
@@ -670,7 +704,6 @@ class StateStore:
 
     def similar_reseller_examples(self, query: str, limit: int = 8) -> list[dict]:
         """Contoh balasan owner yang pertanyaannya mirip dengan pesan reseller sekarang."""
-        import difflib
         q = " ".join(str(query or "").lower().split())
         rows = self.reseller_examples(500)
         scored = []
@@ -678,12 +711,8 @@ class StateStore:
             candidate = " ".join(str(row.get("question") or "").lower().split())
             if not candidate or not engine.is_informative_example(str(row.get("answer") or "")):
                 continue
-            ratio = difflib.SequenceMatcher(None, q, candidate).ratio()
-            q_words = set(q.split())
-            c_words = set(candidate.split())
-            if q_words and c_words:
-                ratio = max(ratio, len(q_words & c_words) / max(1, len(q_words | c_words)))
-            if ratio >= 0.35:
+            ratio = _example_match_score(q, candidate)
+            if ratio >= 0.42:
                 scored.append((ratio, float(row.get("created_at") or 0), row))
         scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
         return [row for _, _, row in scored[: max(1, int(limit))]]

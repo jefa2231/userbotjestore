@@ -1010,5 +1010,93 @@ class AIConfigTests(unittest.TestCase):
         self.assertIn("0, False", content)
 
 
+class QualityGuardTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.memory = self.dir / "memory.md"
+        self.memory.write_text("owner biasa balas singkat: siap kak", encoding="utf-8")
+        self.client = FakeClient()
+        self.ai = FakeAI()
+        self.approval = FakeApprovalService()
+        self.store = StateStore(self.dir / "state.sqlite3")
+        self.daemon = daemon_mod.AutoReplyDaemon(
+            data_dir=self.dir, memory_path=self.memory, client=self.client,
+            ai=self.ai, approval_service=self.approval, store=self.store, debounce_sec=0.01,
+        )
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_examples_reject_profanity_and_payment_pii(self):
+        self.assertFalse(engine.is_informative_example("ada ya memek"))
+        self.assertFalse(engine.is_informative_example("transfer aja ke dana 081234567890 ya kak"))
+        self.assertFalse(engine.is_informative_example("lanjut ke rekening 1234567890 ya"))
+        self.assertTrue(engine.is_informative_example("300rb ya kak"))
+        self.assertTrue(engine.is_informative_example("sip, transfer aja ke rekening biasa ya, nanti aku cek"))
+
+    def test_reply_guard_blocks_invented_price_and_pii(self):
+        self.assertEqual(engine.reply_guard_reason("proxy 1 bulan 300k ya kak"), "")
+        self.assertEqual(engine.reply_guard_reason("website 40rb/minggu, 80rb/bulan"), "")
+        self.assertEqual(engine.reply_guard_reason("promo 150k aja kak"), "price_guard")
+        self.assertEqual(engine.reply_guard_reason("tf ke dana 081234567890 ya"), "reply_payment_pii_guard")
+        self.assertEqual(engine.reply_guard_reason("dasar goblok"), "reply_profanity_guard")
+        res = engine.route_draft({"reply": "promo 150k aja kak", "confidence": 0.95}, None)
+        self.assertEqual(res["route"], "approval")
+        self.assertEqual(res["reason"], "price_guard")
+        custom = {"products": {"website_phishing": {"name": "Website", "prices": [{"label": "1w", "price": 45000}]}}}
+        ok = engine.route_draft({"reply": "website 45rb ya kak", "confidence": 0.95}, None, catalog=custom)
+        self.assertEqual(ok["route"], "send")
+        bad = engine.route_draft({"reply": "website 40rb ya kak", "confidence": 0.95}, None, catalog=custom)
+        self.assertEqual(bad["route"], "approval")
+
+    def test_owner_facts_preserved_checks_numbers_and_links(self):
+        self.assertTrue(engine.owner_facts_preserved("promo 250k di demo.jestore.web.id", "promo 250k di demo.jestore.web.id ya"))
+        self.assertFalse(engine.owner_facts_preserved("promo 250k di demo.jestore.web.id", "promo 200k di demo.jestore.web.id ya"))
+        self.assertFalse(engine.owner_facts_preserved("cek demo.jestore.web.id", "cek website aja"))
+
+    def test_similar_examples_skip_old_polluted_rows(self):
+        import sqlite3 as sq
+        self.store.add_owner_example(111, "cara ganti octet 3 gimana?", "300rb ya kak", "retail", 10.0)
+        conn = sq.connect(str(self.dir / "state.sqlite3"))
+        try:
+            conn.execute(
+                "INSERT INTO owner_examples(chat_id,audience,question,answer,created_at) VALUES(?,?,?,?,?)",
+                (222, "retail", "cara ganti octet 3 gimana?", "ip oct nya gak aku kasih tau wok 081234567890", 20.0),
+            )
+            conn.execute(
+                "INSERT INTO owner_examples(chat_id,audience,question,answer,created_at) VALUES(?,?,?,?,?)",
+                (333, "retail", "ini bgus ga", "maksudnya yang mana itu bro", 30.0),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        got = self.store.similar_owner_examples("retail", "cara ganti octet 3 gimana", limit=5)
+        self.assertEqual(len(got), 1)
+        self.assertEqual(int(got[0]["chat_id"]), 111)
+
+    def test_rewrite_correction_falls_back_when_numbers_change(self):
+        approval = {"question": "promo?", "language": "id", "chat_id": 555, "chat_title": "Budi"}
+        self.ai.raw = '{"confidence": 1.0, "reply": "promo 200k sampai akhir bulan ya kak", "reason": "polish"}'
+        got = asyncio.run(self.daemon._rewrite_owner_correction(approval, "promo 250k sampai akhir bulan"))
+        self.assertEqual(got, "promo 250k sampai akhir bulan")
+        self.ai.raw = '{"confidence": 1.0, "reply": "promo 250k sampai akhir bulan ya kak", "reason": "polish"}'
+        got = asyncio.run(self.daemon._rewrite_owner_correction(approval, "promo 250k sampai akhir bulan"))
+        self.assertIn("250k", got)
+        self.assertIn("ya kak", got)
+
+    def test_read_memory_drops_profanity_and_pii_lines(self):
+        self.memory.write_text("baris aman\nngelooping memek\n081217438920 dana\nbaris aman dua", encoding="utf-8")
+        mem = self.daemon._read_memory()
+        self.assertIn("baris aman", mem)
+        self.assertNotIn("memek", mem)
+        self.assertNotIn("081217438920", mem)
+
+    def test_prompt_has_anti_hallucination_rules(self):
+        prompt = engine.build_system_prompt("id", "", is_private=True)
+        self.assertIn("ANTI-HALU", prompt)
+        self.assertIn("Jangan mengarang langkah teknis", prompt)
+
+
 if __name__ == "__main__":
     unittest.main()

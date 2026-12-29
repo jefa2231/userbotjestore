@@ -638,7 +638,21 @@ _TOPICS: tuple[tuple[str, str, str], ...] = (
      r"\b(admin|owner|min|mod|rules|aturan|kick|ban|mute|warn|link|grup|group|open|rekber|tag|promosi)\b"),
 )
 
-_PROFANITY = re.compile(r"\b(kontol|anjing|bangsat|goblok|tolol|asu|babi|ngentot|jancok)\b", re.I)
+_PROFANITY = re.compile(
+    r"\b(kontol|anjing|bangsat|goblok|tolol|asu|babi|ngentot|jancok|memek|jembut|puki|tai|pepek|itil|kampret|kntl|mmk)\b",
+    re.I,
+)
+_PHONE_RE = re.compile(r"(?<!\d)(?:\+?62|0)8\d{7,12}(?!\d)")
+_PAYMENT_ACCOUNT_RE = re.compile(
+    r"\b(dana|ovo|gopay|shopeepay|linkaja|rekening|norek|bca|bri|bni|mandiri)\b", re.I
+)
+
+
+def _has_payment_pii(text: str) -> bool:
+    raw = str(text or "")
+    if _PHONE_RE.search(raw):
+        return True
+    return bool(_PAYMENT_ACCOUNT_RE.search(raw) and re.search(r"\d{4,}", raw))
 _TEMPLATE_PREFIXES = ("Buy Jestore Proxy", "Renew Jestore Proxy", "TRANSACTION COMPLETED")
 
 def _clean_quote(text: str) -> str:
@@ -660,6 +674,8 @@ def _usable_pair(pair: dict) -> tuple[str, str] | None:
     if a.startswith(_TEMPLATE_PREFIXES) or "Buy Jestore Proxy" in a:
         return None
     if _PROFANITY.search(q) or _PROFANITY.search(a):
+        return None
+    if _has_payment_pii(q) or _has_payment_pii(a):
         return None
     if not re.search(r"[A-Za-z]", a):
         return None
@@ -737,6 +753,8 @@ def _build_knowledge(conn: sqlite3.Connection, pairs: list[dict]) -> dict:
         text = _clean_quote(row["text"])
         if not text or text.startswith(_TEMPLATE_PREFIXES):
             continue
+        if _PROFANITY.search(text) or _has_payment_pii(text):
+            continue
         key = _normalize_question(text)[:120]
         if key in seen_ann:
             continue
@@ -752,6 +770,10 @@ def _build_knowledge(conn: sqlite3.Connection, pairs: list[dict]) -> dict:
     ):
         text = _clean_quote(row["text"])
         if not text or text.startswith(_TEMPLATE_PREFIXES):
+            continue
+        if _PROFANITY.search(text) or _has_payment_pii(text):
+            continue
+        if "harga lama" in text.lower():
             continue
         if not re.search(r"\b(rp|idr|\d+\s*k\b|\d{2,3}[.,]\d{3})\b", text, re.I):
             continue

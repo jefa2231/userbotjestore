@@ -88,17 +88,116 @@ def clean_reply(text: str, max_chars: int = 900) -> str:
     return raw.strip()
 
 
+_PROFANITY_RE = re.compile(
+    r"\b(memek|kontol|ngentot|anjing|bangsat|jembut|puki|tai|babi|pepek|itil|"
+    r"tolol|goblok|asu|jancok|kampret|kntl|mmk)\b",
+    re.IGNORECASE,
+)
+_PHONE_RE = re.compile(r"(?<!\d)(?:\+?62|0)8\d{7,12}(?!\d)")
+_PAYMENT_ACCOUNT_RE = re.compile(
+    r"\b(dana|ovo|gopay|shopeepay|linkaja|rekening|norek|bca|bri|bni|mandiri)\b",
+    re.IGNORECASE,
+)
+
+
+def contains_payment_pii(text: str) -> bool:
+    """Nomor HP/e-wallet/rekening yang tidak boleh ikut contoh atau auto-reply."""
+    raw = str(text or "")
+    if _PHONE_RE.search(raw):
+        return True
+    return bool(_PAYMENT_ACCOUNT_RE.search(raw) and re.search(r"\d{4,}", raw))
+
+
 def is_informative_example(answer: str) -> bool:
-    """Contoh pendek/candaan/AI-banter tidak layak ditiru sebagai balasan customer."""
+    """Contoh pendek/candaan/AI-banter/kasar/PII tidak layak ditiru."""
     raw = str(answer or "").strip()
     if not raw:
         return False
     if _LEAK_RE.search(raw) or re.search(r"\b(ai|bot)\b", raw, re.IGNORECASE):
         return False
+    if _PROFANITY_RE.search(raw) or contains_payment_pii(raw):
+        return False
     tokens = re.findall(r"[0-9a-zA-Z]+", raw.lower())
     if len(tokens) < 3 or len(set(tokens)) < 3:
         return False
     return len(" ".join(tokens)) >= 10
+
+
+def sanitize_memory(memory_text: str) -> str:
+    """Buang baris memori yang memuat kata kasar atau PII pembayaran."""
+    kept: list[str] = []
+    for line in str(memory_text or "").splitlines():
+        if _PROFANITY_RE.search(line) or contains_payment_pii(line):
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip()
+
+
+def _price_to_int(raw: str) -> int | None:
+    cleaned = str(raw or "").replace(" ", "")
+    if "," in cleaned and "." in cleaned:
+        cleaned = cleaned.replace(".", "").replace(",", ".")
+    elif cleaned.count(".") >= 2 or (cleaned.count(".") == 1 and len(cleaned.split(".")[-1]) == 3):
+        cleaned = cleaned.replace(".", "")
+    elif "," in cleaned:
+        cleaned = cleaned.replace(",", ".")
+    try:
+        return int(round(float(cleaned)))
+    except (TypeError, ValueError):
+        return None
+
+
+def extract_price_values(text: str) -> set[int]:
+    """Ambil nilai rupiah yang disebut di teks (40rb, 300k, Rp 80.000, 350.000)."""
+    raw = str(text or "")
+    values: set[int] = set()
+    for m in re.finditer(r"\brp\.?\s*(\d{1,3}(?:[.,]\d{3})+|\d+)", raw, re.IGNORECASE):
+        val = _price_to_int(m.group(1))
+        if val:
+            values.add(val)
+    for m in re.finditer(r"(?<![\d.,])(\d+(?:[.,]\d+)?)\s*(k|rb|ribu|jt|juta)\b", raw, re.IGNORECASE):
+        unit = m.group(2).lower()
+        mult = 1_000_000 if unit in ("jt", "juta") else 1000
+        try:
+            val = int(round(float(m.group(1).replace(",", ".")) * mult))
+        except ValueError:
+            continue
+        if val > 0:
+            values.add(val)
+    for m in re.finditer(r"(?<![\d.,])(\d{1,3}(?:\.\d{3})+|\d{5,})(?![\d.,])", raw):
+        val = _price_to_int(m.group(1))
+        if val and not (1900 <= val <= 2100):
+            values.add(val)
+    return values
+
+
+def reply_guard_reason(text: str, allowed_prices: frozenset[int] | set[int] | None = None) -> str:
+    """Alasan balasan AI tidak boleh auto-send; string kosong berarti aman."""
+    raw = str(text or "")
+    if _LEAK_RE.search(raw):
+        return "ai_disclosure_leak"
+    if _PROFANITY_RE.search(raw):
+        return "reply_profanity_guard"
+    if contains_payment_pii(raw):
+        return "reply_payment_pii_guard"
+    allowed = frozenset(allowed_prices) if allowed_prices is not None else catalog_mod.price_values()
+    bad = {v for v in extract_price_values(raw) if v not in allowed}
+    if bad:
+        return "price_guard"
+    return ""
+
+
+def owner_facts_preserved(source: str, rewritten: str) -> bool:
+    """Pastikan angka dan link dari koreksi owner tidak hilang/berubah saat dirapikan."""
+    def facts(text: str) -> tuple[set[str], set[str]]:
+        raw = str(text or "")
+        nums = {n.replace(",", ".") for n in re.findall(r"\d+(?:[.,]\d+)?", raw)}
+        urls = set(re.findall(r"https?://[^\s]+|(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/[^\s]*)?", raw, re.IGNORECASE))
+        return nums, {u.rstrip(".,)") for u in urls}
+
+    src_nums, src_urls = facts(source)
+    out_nums, out_urls = facts(rewritten)
+    return src_nums <= out_nums and src_urls <= out_urls
 
 
 _PAYMENT_PROOF_RE = re.compile(
@@ -140,7 +239,7 @@ def build_system_prompt(
         gate = (
             "Ini PRIVATE CHAT 1-on-1 dengan pelanggan. WAJIB set should_reply=true untuk pesan langsung berupa pertanyaan, sapaan, keluhan, minta bantuan, atau topik apa pun yang perlu dijawab, termasuk pertanyaan teknis/verifikasi/link di luar katalog. "
             "Kalau jawabannya tidak ada di fakta bisnis atau ragu, tetap should_reply=true tapi set confidence rendah (di bawah 0.72) dan tulis draft singkat supaya owner bisa Approve/Edit lewat approval. "
-            "KHUSUS chat reseller (contoh: mrfatulalit): dia reseller JeStore yang jual ke pembeli sendiri lalu setor/transfer ke owner. Kalau ada contoh balasan owner sebelumnya yang mirip, tiru pola dan keputusan owner itu (confidence tinggi). Jangan kasih harga retail/QRIS ke reseller; kalau belum ada contoh yang cocok atau ragu soal setoran, set confidence rendah biar owner yang putuskan. "
+            "KHUSUS chat reseller (contoh: mrfatulalit): dia reseller JeStore yang jual ke pembeli sendiri lalu setor/transfer ke owner. Kalau ada contoh balasan owner sebelumnya yang mirip, tiru pola dan keputusan owner itu (confidence tinggi). Jangan kasih harga retail/QRIS ke reseller; kalau belum ada contoh yang cocok atau ragu soal setoran, set confidence rendah biar owner yang putuskan. Jangan auto-send balasan template 'ok, aku cek dulu ya' dengan confidence tinggi; kalau tidak ada contoh owner yang benar-benar mirip, set confidence di bawah 0.72. "
             "Set should_reply=false (JANGAN balas, jangan bikin draft) hanya untuk acknowledgment/terima kasih singkat setelah dijawab ('ok', 'sip', 'makasih', 'oke deh'), emoji/reaction doang, spam, atau kalau owner sudah menangani manual dan pelanggan cuma menyahut singkat (mis. 'gmn wok'/'wkwk ini AI njir')."
         )
     else:
@@ -163,6 +262,12 @@ def build_system_prompt(
         "atau jawaban contoh yang tidak cocok dengan pertanyaan dan konteks terbaru. "
         "Kalau pelanggan tanya di luar fakta ini atau kasusnya rumit (refund, komplain keras, minta hal aneh, "
         "tidak yakin), set confidence rendah (di bawah 0.72) dan biarkan owner yang putuskan.\n\n"
+        "=== ANTI-HALU & ATURAN DRAFT ===\n"
+        "Jangan mengarang langkah teknis/operasional (cara ganti octet, setting, whitelist, hosting, dll) yang tidak ada di fakta bisnis. "
+        "Kalau ditanya hal teknis di luar fakta atau pesannya ambigu (mis. 'ini bagus ga', atau cuma kirim IP/angka), jangan berspekulasi; "
+        "tulis draft singkat berisi klarifikasi atau 'sebentar ya, aku cek dulu' dengan confidence di bawah 0.72. "
+        "Draft untuk approval tetap sopan dan siap kirim: jangan pernah menyalin kata kasar, nomor HP/e-wallet/rekening, link pembayaran, atau harga lama dari memori/contoh. "
+        "Jangan pakai kata filler bahasa Inggris seperti 'wait' kalau pelanggan berbahasa Indonesia. Reason singkat dalam Bahasa Indonesia.\n\n"
         "=== KAPAN HARUS MEMBALAS (GATE WAJIB) ===\n"
         "Baca riwayat terbaru dulu.\n"
         f"{gate}\n\n"
@@ -311,6 +416,7 @@ def route_draft(
     ai_error: bool = False,
     force_approval: bool = False,
     force_reason: str | None = None,
+    catalog: dict | None = None,
 ) -> dict:
     """Tentukan kirim langsung atau minta approval owner."""
     reply = str(draft.get("reply") or "").strip()
@@ -345,8 +451,9 @@ def route_draft(
         return {"route": "approval", "text": reply, "reason": reason or "low_confidence", "confidence": confidence}
     if max_chars and len(reply) > int(max_chars):
         return {"route": "approval", "text": reply, "reason": "reply_too_long", "confidence": confidence}
-    if _LEAK_RE.search(reply):
-        return {"route": "approval", "text": reply, "reason": "ai_disclosure_leak", "confidence": confidence}
+    guard = reply_guard_reason(reply, catalog_mod.price_values(catalog))
+    if guard:
+        return {"route": "approval", "text": reply, "reason": guard, "confidence": confidence}
     return {"route": "send", "text": reply, "reason": reason or "confident", "confidence": confidence}
 
 
