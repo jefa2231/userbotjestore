@@ -110,6 +110,13 @@ class EngineAndFaqTests(unittest.TestCase):
         self.assertEqual(engine.parse_ai_output('{"confidence": 0.9, "reply": "ok", "reason": "x"}')["should_reply"], True)
 
 
+    def test_is_payment_proof_detects_transfer_and_ignores_questions(self):
+        self.assertTrue(engine.is_payment_proof("Saya telah berhasil mengirimkan Rp10.000 ke rekening kamu melalui SeaBank."))
+        self.assertTrue(engine.is_payment_proof("ini tf 10k ya"))
+        self.assertTrue(engine.is_payment_proof("transaksi berhasil"))
+        self.assertFalse(engine.is_payment_proof("cara transfer gimana?"))
+        self.assertFalse(engine.is_payment_proof("kak web berapa?"))
+
 class StoreTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -628,6 +635,20 @@ class DaemonTests(unittest.TestCase):
         self.assertEqual(rec["original_text"], "ada diskon ga kak?")
         self.assertEqual(rec["msg_ids"], "1")
         self.assertEqual(rec["reply_to_msg_id"], 1)
+
+    def test_payment_proof_goes_to_approval_not_auto_send(self):
+        self.ai.raw = '{"confidence": 0.95, "reply": "ok, aku cek dulu ya", "reason": "kirim bukti tf"}'
+        caption = "Saya telah berhasil mengirimkan Rp10.000 ke rekening kamu melalui SeaBank."
+        async def scenario():
+            await self._send(FakeEvent(8036128342, caption, msg_id=1642919))
+            await asyncio.sleep(0.08)
+        asyncio.run(scenario())
+        self.assertEqual(self.client.sent, [])
+        self.assertEqual(len(self.approval.requests), 1)
+        rec = self.store.list_approvals()[0]
+        self.assertEqual(rec["status"], "pending")
+        self.assertEqual(rec["reason"], "payment_proof_owner_check")
+        self.assertEqual(rec["original_text"], caption)
 
     def test_reason_corrections_are_injected_into_future_prompt(self):
         self.store.add_reason_correction(

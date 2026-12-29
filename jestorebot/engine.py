@@ -101,6 +101,31 @@ def is_informative_example(answer: str) -> bool:
     return len(" ".join(tokens)) >= 10
 
 
+_PAYMENT_PROOF_RE = re.compile(
+    r"(?:"
+    r"(?:saya|aku|sy|gw|gue|kami)\s+(?:telah|sudah|udah|barusan|baru\s+saja|dah)\s+(?:berhasil\s+)?(?:mengirim(?:kan)?|transfer|tf|kirim|membayar|bayar)\b"
+    r"|\bberhasil\s+(?:mengirim(?:kan)?|transfer|tf|membayar|melakukan\s+pembayaran)\b"
+    r"|\btransaksi\s+berhasil\b"
+    r"|\bpembayaran\s+(?:anda\s+)?(?:telah\s+|sudah\s+)?berhasil\b"
+    r"|\bbukti\s+(?:transfer|tf|pembayaran)\b"
+    r"|\b(?:ini|nih|ni)\s+(?:tf|transfer)(?:nya)?\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def is_payment_proof(text: str) -> bool:
+    """True kalau pesan adalah klaim/bukti transfer atau pembayaran berhasil.
+
+    Dipakai untuk memaksa draft masuk approval owner: bot tidak boleh
+    auto-send balasan template 'ok, aku cek dulu ya' untuk pembayaran.
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    return bool(_PAYMENT_PROOF_RE.search(raw))
+
+
 def build_system_prompt(
     lang: str = "id",
     memory_text: str = "",
@@ -141,6 +166,8 @@ def build_system_prompt(
         "=== KAPAN HARUS MEMBALAS (GATE WAJIB) ===\n"
         "Baca riwayat terbaru dulu.\n"
         f"{gate}\n\n"
+        "=== BUKTI TRANSFER/PEMBAYARAN ===\n"
+        "Kalau pelanggan mengirim bukti transfer/pembayaran (foto transfer, transaksi berhasil, 'saya sudah tf', nominal masuk), JANGAN auto-send balasan template 'ok, aku cek dulu ya' dan jangan klaim pembayaran sudah terverifikasi. Set confidence rendah (di bawah 0.72) dan tulis draft singkat yang minta konfirmasi paket/detail pembeli; sistem akan mengarahkan draft ke approval owner.\n\n"
         "=== ATURAN BAHASA ===\n"
         f"Balas dalam {lang_name} mengikuti bahasa pelanggan. Kalau pelanggan campur, ikuti bahasa dominannya. "
         "Untuk Chinese gunakan Mandarin sederhana; untuk English pakai English santai.\n\n"
@@ -283,6 +310,7 @@ def route_draft(
     max_chars: int = 900,
     ai_error: bool = False,
     force_approval: bool = False,
+    force_reason: str | None = None,
 ) -> dict:
     """Tentukan kirim langsung atau minta approval owner."""
     reply = str(draft.get("reply") or "").strip()
@@ -294,8 +322,10 @@ def route_draft(
 
     if draft.get("should_reply") is False:
         if force_approval:
-            return {"route": "approval", "text": reply or "", "reason": reason or "reseller_owner_handles", "confidence": 0.0}
+            return {"route": "approval", "text": reply or "", "reason": force_reason or reason or "reseller_owner_handles", "confidence": 0.0}
         return {"route": "ignore", "text": "", "reason": reason or "not_relevant", "confidence": 0.0}
+    if force_approval:
+        return {"route": "approval", "text": reply, "reason": force_reason or reason or "reseller_owner_handles", "confidence": confidence}
     if ai_error:
         if faq_key:
             lang = str(draft.get("lang") or "id")
@@ -309,8 +339,6 @@ def route_draft(
             "confidence": 0.0,
             "ai_error": True,
         }
-    if force_approval:
-        return {"route": "approval", "text": reply, "reason": reason or "reseller_owner_handles", "confidence": confidence}
     if not reply:
         return {"route": "approval", "text": "", "reason": reason or "empty_reply", "confidence": confidence}
     if confidence < float(threshold):

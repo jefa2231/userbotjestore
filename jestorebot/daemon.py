@@ -395,6 +395,7 @@ class AutoReplyDaemon:
         if not texts:
             return
         question = "\n".join(texts).strip()
+        payment_proof = engine.is_payment_proof(question)
         title = str(buf.get("title") or chat_id)
         username = str(buf.get("username") or "")
         reseller_chat = engine.is_reseller(chat_id, username=username, title=title)
@@ -419,7 +420,8 @@ class AutoReplyDaemon:
             user = (
                 "CATATAN: Chat ini RESELLER JeStore (bukan customer retail). Dia biasa lapor ada pembeli lewat dia "
                 "atau mau setoran/transfer ke owner. Ikuti contoh balasan owner sebelumnya kalau pesannya mirip; "
-                "kalau belum ada contoh/masih ragu, confidence rendah. Jangan kasih harga retail/QRIS.\n\n" + user
+                "kalau belum ada contoh/masih ragu, confidence rendah. Jangan kasih harga retail/QRIS. "
+                "Kalau dia kirim bukti transfer/setoran, jangan auto-send; tulis draft singkat minta konfirmasi paket/detail, sistem arahkan ke approval owner.\n\n" + user
             )
         prompt = system + "\n\n" + user
 
@@ -444,7 +446,8 @@ class AutoReplyDaemon:
             threshold=self.confidence_threshold,
             max_chars=cfgmod.MAX_REPLY_CHARS,
             ai_error=ai_error,
-            force_approval=False,
+            force_approval=payment_proof,
+            force_reason="payment_proof_owner_check" if payment_proof else None,
         )
         if decision["route"] == "ignore":
             self.log(f"diabaikan (tidak relevan) chat={chat_id} reason={decision.get('reason', '')[:80]}")
