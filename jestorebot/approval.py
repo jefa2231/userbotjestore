@@ -131,11 +131,27 @@ def build_chat_link(chat_id: int, message_id: int | None = None, username: str =
             link += f"/{mid}"
         return link
     if cid > 0:
+        if uname:
+            return f"https://t.me/{uname}"
         return f"tg://openmessage?user_id={cid}"
     return ""
 
 
-def _keyboard(approval_id: str, *, has_suggestion: bool = False) -> dict:
+def approval_chat_link(approval: dict) -> str:
+    chat_id = int(approval.get("chat_id") or 0)
+    ids_raw = str(approval.get("msg_ids") or "").strip()
+    last_mid = 0
+    if ids_raw:
+        try:
+            last_mid = int(ids_raw.split(",")[-1])
+        except (TypeError, ValueError):
+            last_mid = 0
+    return str(approval.get("source_link") or "").strip() or build_chat_link(
+        chat_id, last_mid or None, username=str(approval.get("username") or "")
+    )
+
+
+def _keyboard(approval_id: str, *, has_suggestion: bool = False, chat_url: str = "") -> dict:
     rows = [
         [
             {"text": "✅ Approve", "callback_data": f"ap:{approval_id}"},
@@ -152,20 +168,15 @@ def _keyboard(approval_id: str, *, has_suggestion: bool = False) -> dict:
     ]
     if has_suggestion:
         rows[-1].append({"text": "✅ Pakai Saran", "callback_data": f"sa:{approval_id}"})
+    if chat_url:
+        rows.append([{"text": "💬 Buka Chat", "url": chat_url}])
     return {"inline_keyboard": rows}
 
 
 def format_approval_text(approval: dict) -> str:
     title = str(approval.get("chat_title") or "").strip() or f"chat {approval.get('chat_id')}"
     chat_id = int(approval.get("chat_id") or 0)
-    ids_raw = str(approval.get("msg_ids") or "").strip()
-    last_mid = 0
-    if ids_raw:
-        try:
-            last_mid = int(ids_raw.split(",")[-1])
-        except (TypeError, ValueError):
-            last_mid = 0
-    link = str(approval.get("source_link") or "").strip() or build_chat_link(chat_id, last_mid or None)
+    link = approval_chat_link(approval)
     original = str(approval.get("original_text") or approval.get("question") or "").strip()
     question = _shorten(original or "(kosong)", 1400)
     draft = _shorten(approval.get("draft") or "(kosong)", 1400)
@@ -241,6 +252,7 @@ class ApprovalService:
             "reply_markup": _keyboard(
                 str(approval["id"]),
                 has_suggestion=bool(str(approval.get("suggested_text") or "").strip()),
+                chat_url=approval_chat_link(approval),
             ),
         }
         last_exc: Exception | None = None
@@ -299,6 +311,7 @@ class ApprovalService:
                 "reply_markup": _keyboard(
                     str(approval["id"]),
                     has_suggestion=bool(str(approval.get("suggested_text") or "").strip()),
+                    chat_url=approval_chat_link(approval),
                 ),
             }
             try:
@@ -377,6 +390,7 @@ class ApprovalService:
             payload["reply_markup"] = _keyboard(
                 str(approval.get("id") or ""),
                 has_suggestion=bool(str(approval.get("suggested_text") or "").strip()),
+                chat_url=approval_chat_link(approval),
             )
         try:
             await asyncio.to_thread(self.api.call, "editMessageText", payload, 15.0)

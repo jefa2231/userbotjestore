@@ -233,6 +233,7 @@ class ApprovalServiceTests(unittest.TestCase):
         self.assertIn("Vda brp om", text)
         self.assertIn("Link chat:", text)
         self.assertEqual(ap.build_chat_link(5959751892, 55), "tg://openmessage?user_id=5959751892")
+        self.assertEqual(ap.build_chat_link(5959751892, 55, username="@budi"), "https://t.me/budi")
         self.assertEqual(ap.build_chat_link(-1003876421426, 77), "https://t.me/c/3876421426/77")
         self.assertEqual(ap.build_chat_link(-1003876421426, 77, username="@JeStoreProxy"), "https://t.me/JeStoreProxy/77")
         grp = {"id": "a2", "chat_id": -1003876421426, "chat_title": "JeStore Proxy Groups",
@@ -249,10 +250,12 @@ class ApprovalServiceTests(unittest.TestCase):
         method, payload = self.api.calls[-1]
         self.assertEqual(method, "sendMessage")
         kb = payload["reply_markup"]["inline_keyboard"]
-        datas = [b["callback_data"] for row in kb for b in row]
+        datas = [b.get("callback_data") for row in kb for b in row]
         self.assertIn("ap:" + rec["id"], datas)
         self.assertIn("rj:" + rec["id"], datas)
         self.assertIn("ed:" + rec["id"], datas)
+        urls = [b.get("url") for row in kb for b in row if b.get("url")]
+        self.assertEqual(urls, ["tg://openmessage?user_id=10"])
         self.assertIn("er:" + rec["id"], datas)
         self.assertIn("sg:" + rec["id"], datas)
         self.assertTrue(any("Edit Alasan" in b["text"] for row in kb for b in row))
@@ -266,7 +269,7 @@ class ApprovalServiceTests(unittest.TestCase):
         self.assertEqual(n, 1)
         method, payload = self.api.calls[-1]
         self.assertEqual(method, "editMessageText")
-        datas = [b["callback_data"] for row in payload["reply_markup"]["inline_keyboard"] for b in row]
+        datas = [b.get("callback_data") for row in payload["reply_markup"]["inline_keyboard"] for b in row]
         self.assertIn("er:" + rec["id"], datas)
 
     def _callback(self, data, user_id=cfg.OWNER_USER_ID):
@@ -392,7 +395,7 @@ class ApprovalServiceTests(unittest.TestCase):
         self.assertEqual(edit_method, "editMessageText")
         self.assertIn("Saran AI", edit_payload["text"])
         kb = edit_payload["reply_markup"]["inline_keyboard"]
-        datas = [b["callback_data"] for row in kb for b in row]
+        datas = [b.get("callback_data") for row in kb for b in row]
         self.assertIn("sa:" + rec["id"], datas)
         self.assertIn("sg:" + rec["id"], datas)
         asyncio.run(self.service.handle_update(self._callback("sa:" + rec["id"])))
