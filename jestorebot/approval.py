@@ -712,15 +712,25 @@ class ApprovalService:
             await self.resend_unsent()
         except Exception as exc:
             self.log(f"refresh pending keyboards error: {type(exc).__name__}")
+        failures = 0
+        last_error_log = 0.0
         while not stop_event.is_set():
             try:
                 updates = await asyncio.to_thread(
                     self.api.get_updates, offset, self.poll_timeout, ["callback_query", "message"]
                 )
+                if failures:
+                    self.log(f"approval poll pulih setelah {failures}x error")
+                    failures = 0
             except Exception as exc:
-                self.log(f"approval poll error: {exc}")
+                failures += 1
+                now = time.monotonic()
+                if failures == 1 or now - last_error_log >= 60.0:
+                    self.log(f"approval poll error ({failures}x berturut): {exc}")
+                    last_error_log = now
+                delay = min(30.0, 3.0 * (2 ** min(failures - 1, 3)))
                 try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=3.0)
+                    await asyncio.wait_for(stop_event.wait(), timeout=delay)
                 except asyncio.TimeoutError:
                     pass
                 continue

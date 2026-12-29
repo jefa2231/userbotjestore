@@ -12,6 +12,11 @@ ai-server.json
 memory/
 logs/
 
+# local agent tool state
+.opencode/
+.serena/
+.swarm/
+
 # python
 __pycache__/
 *.py[cod]

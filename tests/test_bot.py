@@ -37,6 +37,21 @@ class EngineAndFaqTests(unittest.TestCase):
         self.assertIn("WAJIB set should_reply=true", text)
         self.assertNotIn("Kalau ragu apakah relevan, pilih should_reply=false", text)
 
+    def test_prompt_direct_learned_reply_not_hold_template(self):
+        text = engine.build_system_prompt("id", "", is_private=True)
+        self.assertIn("susun draft konkret", text)
+        self.assertIn("Jangan mengulang template tunda", text)
+        self.assertIn("jangan pakai template tunda", text)
+        self.assertNotEqual(engine.ai_failure_hold("id"), "sebentar ya kak, owner cek dulu")
+        self.assertEqual(
+            engine.learned_fallback_draft("id", [{"answer": "bisa langsung order kak"}]),
+            "bisa langsung order kak",
+        )
+        self.assertEqual(
+            engine.learned_fallback_draft("id", [{"answer": "harga spesial 999rb ya kak"}]),
+            engine.ai_failure_hold("id"),
+        )
+
     def test_group_prompt_keeps_banter_ignored(self):
         text = engine.build_system_prompt("id", "", is_private=False)
         self.assertIn("Ini GRUP", text)
@@ -582,6 +597,18 @@ class DaemonTests(unittest.TestCase):
         self.assertIn("demo.jestore.web.id", self.ai.prompts[0])
         self.assertIn("PRIVATE CHAT 1-on-1", self.ai.prompts[0])
 
+    def test_ai_down_uses_learned_owner_example(self):
+        self.store.add_owner_example(555, "website bisa custom domain ga", "bisa kak, tinggal kasih domainnya", "retail")
+        self.ai.error = AIError("AI HTTP 429: free usage limit reached")
+        async def scenario():
+            await self._send(FakeEvent(555, "website bisa custom domain ga?", msg_id=1))
+            await asyncio.sleep(0.08)
+        asyncio.run(scenario())
+        self.assertEqual(self.client.sent, [])
+        rec = self.store.list_approvals()[0]
+        self.assertEqual(rec["reason"], "ai_unavailable")
+        self.assertEqual(rec["draft"], "bisa kak, tinggal kasih domainnya")
+
     def test_debounce_merges_consecutive_messages(self):
         async def scenario():
             await self._send(FakeEvent(555, "halo kak", msg_id=1))
@@ -953,6 +980,24 @@ class AIConfigTests(unittest.TestCase):
             )
             ai2 = OpenCodeAI(tmp, port=28996, model="custom-a", fallback_models=["custom-b", "custom-a"])
             self.assertEqual(ai2.models, ["custom-a", "custom-b"])
+
+    def test_ai_isolated_config_loads_same_infinite_plugin_as_desktop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = Path(tmp) / "plugin"
+            plugin.mkdir()
+            old = os.environ.get("JESTORE_INFINITE_PLUGIN")
+            os.environ["JESTORE_INFINITE_PLUGIN"] = str(plugin)
+            try:
+                ai = OpenCodeAI(Path(tmp) / "data", port=28996)
+                env, _ = ai._prepare_env()
+            finally:
+                if old is None:
+                    os.environ.pop("JESTORE_INFINITE_PLUGIN", None)
+                else:
+                    os.environ["JESTORE_INFINITE_PLUGIN"] = old
+            saved = json.loads((Path(tmp) / "data" / "ai-server" / "config" / "opencode.json").read_text(encoding="utf-8"))
+            self.assertIn(str(plugin).replace("\\", "/"), saved["plugins"])
+            self.assertEqual(env["XDG_CONFIG_HOME"], str(Path(tmp) / "data" / "ai-server" / "config"))
 
     def test_ai_generate_waits_and_retries_primary_before_fallback_on_limit(self):
         with tempfile.TemporaryDirectory() as tmp:

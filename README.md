@@ -26,7 +26,7 @@ Bot auto-reply Telegram untuk **JeStore**. Jalan pakai sesi userbot Telegram (Te
 - Bahasa: Indonesia (default), English, Chinese (Mandarin).
 - Belajar tiap jam: export chat yang diizinkan + rebuild memori gaya (`memory/telegram-reply-style.md`, gitignored) dan `profile.json` di data dir.
 - Koreksi owner (Edit Balasan/Edit Alasan) selalu menang atas contoh lama; contoh candaan/singkatan tidak jelas dan balasan otomatis bot tidak dipelajari ulang sebagai balasan manual owner.
-- AI memakai server OpenCode terisolasi milik bot sendiri (port `28995`, config minimal, XDG dir terpisah) supaya tidak bergantung server Rune dan cepat (~6 detik).
+- AI memakai server OpenCode terisolasi milik bot sendiri (port `28995`, XDG dir terpisah) yang memuat plugin infinite yang sama dengan OpenCode desktop (retry/rotasi IP saat free limit). Plugin ditemukan otomatis dari `JESTORE_INFINITE_PLUGIN`, config global `~/.config/opencode/opencode.json`, atau folder `Downloads/opencode-infinite-plugin-0.8.0/plugin`.
 - Autostart setelah reboot Windows: Scheduled Task `JeStoreAutoReplyBot` (at logon) + fallback Startup folder + watchdog single-instance yang restart daemon kalau mati.
 
 ## Layout
@@ -46,7 +46,7 @@ jestorebot/
   watchdog.py                 restart-on-crash + single instance
   windows.py                  install/uninstall/status autostart Windows
 memory/                       memori gaya hasil belajar (gitignored)
-tests/                        unit test (45 tes)
+tests/                        unit test (127 tes)
 ```
 
 ## Data & rahasia (di luar repo)
@@ -70,6 +70,7 @@ Repo ini publik. `.gitignore` memblokir semua file di atas plus `memory/`.
 cd E:\github\userbotjestore
 uv venv .venv --python 3.12
 uv pip install --python .venv\Scripts\python.exe -r requirements.txt
+# butuh opencode-cli.exe + plugin infinite OpenCode (lihat JESTORE_INFINITE_PLUGIN)
 .venv\Scripts\python.exe -m jestorebot login          # sekali, butuh OTP Telegram
 .venv\Scripts\python.exe -m jestorebot sync           # export + learn awal
 ```
@@ -94,6 +95,7 @@ Setelah `install-windows`, reboot lalu login Windows: watchdog jalan otomatis (T
 - `JESTORE_BOT_DATA` — override data dir
 - `JESTORE_MEMORY_PATH` — override lokasi file memori markdown
 - `JESTORE_OPENCODE_CLI` — path `opencode-cli.exe` kalau tidak terdeteksi otomatis
+- `JESTORE_INFINITE_PLUGIN` — path folder plugin infinite OpenCode (retry/rotasi free limit); otomatis dari config global kalau kosong
 - `JESTORE_AI_PORT` — port server AI lokal (default 28995)
 - `JESTORE_AI_MODEL` — model utama (default `deepseek-v4.1-flash-free`)
 - `JESTORE_AI_FALLBACK_MODELS` — daftar model cadangan dipisah koma kalau model utama tetap kena limit setelah retry (default kosong/nonaktif, jadi bot selalu pakai `deepseek-v4.1-flash-free`; model utama diulang dengan jeda 5/10/20/40 detik dulu karena limit free-tier reset otomatis, kalau tetap limit draft masuk approval owner)

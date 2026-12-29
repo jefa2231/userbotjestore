@@ -615,7 +615,10 @@ class AutoReplyDaemon:
             except Exception as exc:
                 ai_error = True
                 self.log(f"AI error chat={chat_id}: {type(exc).__name__}: {str(exc)[:160]}")
-                draft = {"reply": engine.ai_failure_hold(lang), "confidence": 0.0, "reason": "ai_unavailable", "lang": lang}
+                draft = {
+                    "reply": engine.learned_fallback_draft(lang, owner_examples, catalog=catalog),
+                    "confidence": 0.0, "reason": "ai_unavailable", "lang": lang,
+                }
 
         reseller_examples = None
         reseller_no_example = bool(reseller_chat and not self.store.similar_reseller_examples(question, limit=8))

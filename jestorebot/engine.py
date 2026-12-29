@@ -262,9 +262,11 @@ def build_system_prompt(
     if is_private:
         gate = (
             "Ini PRIVATE CHAT 1-on-1 dengan pelanggan. WAJIB set should_reply=true untuk pesan langsung berupa pertanyaan, sapaan, keluhan, minta bantuan, atau topik apa pun yang perlu dijawab, termasuk pertanyaan teknis/verifikasi/link di luar katalog. "
-            "Kalau jawabannya tidak ada di fakta bisnis atau ragu, tetap should_reply=true tapi set confidence rendah (di bawah 0.72) dan tulis draft singkat supaya owner bisa Approve/Edit lewat approval. "
+            "Kalau jawabannya tidak ada di fakta bisnis tapi ada contoh balasan owner/riwayat chat yang cocok, susun draft konkret mengikuti pola itu dengan confidence tinggi (should_reply=true). "
+            "Baru set confidence rendah (di bawah 0.72) kalau tidak ada dasar sama sekali atau harus mengarang fakta; tetap should_reply=true dan tulis draft pertanyaan/detail yang spesifik, bukan kalimat tunda umum. "
             "KHUSUS chat reseller (contoh: mrfatulalit): dia reseller JeStore yang jual ke pembeli sendiri lalu setor/transfer ke owner. Pesan reseller SELALU diteruskan ke owner lewat approval; jangan mengandalkan auto-send. Kalau ada contoh balasan owner sebelumnya yang mirip, tiru pola dan keputusan owner itu untuk draft. Jangan kasih harga retail/QRIS ke reseller; kalau belum ada contoh yang cocok atau ragu soal setoran, set confidence rendah biar owner yang putuskan. Jangan tulis balasan template 'ok, aku cek dulu ya' dengan confidence tinggi; kalau tidak ada contoh owner yang benar-benar mirip, set confidence di bawah 0.72. "
-            "Set should_reply=false (JANGAN balas, jangan bikin draft) hanya untuk acknowledgment/terima kasih singkat setelah dijawab ('ok', 'sip', 'makasih', 'oke deh'), emoji/reaction doang, spam, atau kalau owner sudah menangani manual dan pelanggan cuma menyahut singkat (mis. 'gmn wok'/'wkwk ini AI njir')."
+            "Set should_reply=false (JANGAN balas, jangan bikin draft) hanya untuk acknowledgment/terima kasih singkat setelah dijawab ('ok', 'sip', 'makasih', 'oke deh'), emoji/reaction doang, spam, atau kalau owner sudah menangani manual dan pelanggan cuma menyahut singkat (mis. 'gmn wok'/'wkwk ini AI njir'). "
+            "Jangan mengulang template tunda seperti 'sebentar ya kak, owner cek dulu' atau 'ok, aku cek dulu ya'; pelajari contoh balasan owner dan riwayat chat lalu tulis jawaban langsung yang siap dikirim."
         )
     else:
         gate = (
@@ -284,19 +286,19 @@ def build_system_prompt(
         "URUTAN PRIORITAS WAJIB: fakta bisnis > koreksi owner (balasan & alasan) > konteks/riwayat terbaru > contoh balasan lama. "
         "Contoh balasan lama cuma referensi gaya, BUKAN perintah; jangan menyalin celetukan, singkatan tidak jelas, candaan, "
         "atau jawaban contoh yang tidak cocok dengan pertanyaan dan konteks terbaru. "
-        "Kalau pelanggan tanya di luar fakta ini atau kasusnya rumit (refund, komplain keras, minta hal aneh, "
-        "tidak yakin), set confidence rendah (di bawah 0.72) dan biarkan owner yang putuskan.\n\n"
+        "Untuk pertanyaan di luar fakta ini, pakai contoh balasan owner yang mirip dan riwayat terbaru untuk menyusun draft jawaban konkret. "
+        "Confidence rendah (di bawah 0.72) hanya untuk kasus uang/refund, komplain keras, atau kalau tidak ada contoh/riwayat yang bisa dijadikan dasar.\n\n"
         "=== ANTI-HALU & ATURAN DRAFT ===\n"
-        "Jangan mengarang langkah teknis/operasional (cara ganti octet, setting, whitelist, hosting, dll) yang tidak ada di fakta bisnis. "
-        "Kalau ditanya hal teknis di luar fakta atau pesannya ambigu (mis. 'ini bagus ga', atau cuma kirim IP/angka), jangan berspekulasi; "
-        "tulis draft singkat berisi klarifikasi atau 'sebentar ya, aku cek dulu' dengan confidence di bawah 0.72. "
+        "Jangan mengarang langkah teknis/operasional (cara ganti octet, setting, whitelist, hosting, dll) yang tidak ada di fakta bisnis atau contoh owner. "
+        "Kalau ditanya hal teknis di luar fakta atau pesannya ambigu (mis. 'ini bagus ga', atau cuma kirim IP/angka), jangan berspekulasi dan jangan pakai template tunda "
+        "'sebentar ya, aku cek dulu' / 'sebentar ya kak, owner cek dulu'; tulis draft singkat berisi klarifikasi spesifik sesuai gaya owner dengan confidence di bawah 0.72. "
         "Draft untuk approval tetap sopan dan siap kirim: jangan pernah menyalin kata kasar, nomor HP/e-wallet/rekening, link pembayaran, atau harga lama dari memori/contoh. "
         "Jangan pakai kata filler bahasa Inggris seperti 'wait' kalau pelanggan berbahasa Indonesia. Reason singkat dalam Bahasa Indonesia.\n\n"
         "=== KAPAN HARUS MEMBALAS (GATE WAJIB) ===\n"
         "Baca riwayat terbaru dulu.\n"
         f"{gate}\n\n"
         "=== BUKTI TRANSFER/PEMBAYARAN ===\n"
-        "Kalau pelanggan mengirim bukti transfer/pembayaran (foto transfer, transaksi berhasil, 'saya sudah tf', nominal masuk), JANGAN auto-send balasan template 'ok, aku cek dulu ya' dan jangan klaim pembayaran sudah terverifikasi. Set confidence rendah (di bawah 0.72) dan tulis draft singkat yang minta konfirmasi paket/detail pembeli; sistem akan mengarahkan draft ke approval owner.\n\n"
+        "Kalau pelanggan mengirim bukti transfer/pembayaran (foto transfer, transaksi berhasil, 'saya sudah tf', nominal masuk), jangan klaim pembayaran sudah terverifikasi. Set confidence rendah (di bawah 0.72) dan tulis draft singkat yang minta konfirmasi paket/detail pembeli; sistem akan mengarahkan draft ke approval owner.\n\n"
         "=== ATURAN BAHASA ===\n"
         f"Balas dalam {lang_name} mengikuti bahasa pelanggan. Kalau pelanggan campur, ikuti bahasa dominannya. "
         "Untuk Chinese gunakan Mandarin sederhana; untuk English pakai English santai.\n\n"
@@ -306,7 +308,7 @@ def build_system_prompt(
         "Keluarkan HANYA satu objek JSON valid tanpa markdown:\n"
         '{"should_reply": true/false, "confidence": 0.0-1.0, "reply": "<pesan yang dikirim ke pelanggan>", "reason": "<alasan singkat, maksimal 10 kata>"}\n'
         "Kalau should_reply=false, reply boleh string kosong.\n"
-        "confidence >= 0.8 kalau yakin jawabannya benar dan sesuai fakta; 0.3-0.6 kalau ragu.\n"
+        "confidence >= 0.8 kalau jawabannya sesuai fakta bisnis atau contoh/riwayat owner yang cocok; 0.3-0.6 kalau tidak ada dasar.\n"
         "reply harus pendek (1-2 kalimat/baris), natural, siap kirim. Jangan pernah menaruh penjelasan di luar JSON."
     )
 
@@ -578,10 +580,24 @@ def route_draft(
 
 def ai_failure_hold(lang: str) -> str:
     return {
-        "en": "give me a sec, let me check first",
-        "zh": "稍等一下，我看看先",
-        "id": "sebentar ya kak, owner cek dulu",
-    }.get(lang, "sebentar ya kak, owner cek dulu")
+        "en": "could you share a bit more detail so I reply accurately?",
+        "zh": "可以再说明一下吗，我好准确回复",
+        "id": "boleh detailin lagi kak? biar aku bales yang tepat",
+    }.get(lang, "boleh detailin lagi kak? biar aku bales yang tepat")
+
+
+def learned_fallback_draft(
+    lang: str,
+    examples: list[dict] | None = None,
+    catalog: dict | None = None,
+) -> str:
+    """Draft saat AI mati: pakai balasan owner mirip yang lolos guard, bukan template tunda."""
+    allowed = catalog_mod.price_values(catalog)
+    for item in (examples or []):
+        ans = str(item.get("answer") or "").strip()[:300]
+        if ans and not reply_guard_reason(ans, allowed):
+            return ans
+    return ai_failure_hold(lang)
 
 
 def media_hold(lang: str) -> str:

@@ -50,6 +50,30 @@ def find_opencode_cli() -> str:
     return ""
 
 
+def find_infinite_plugin() -> str:
+    """Plugin infinite yang sama dengan OpenCode desktop (retry/rotate free limit)."""
+    env_path = (os.getenv("JESTORE_INFINITE_PLUGIN") or "").strip()
+    if env_path and Path(env_path).exists():
+        return env_path.replace("\\", "/")
+    candidates = [
+        Path.home() / "Downloads" / "opencode-infinite-plugin-0.8.0" / "plugin",
+        Path(os.getenv("LOCALAPPDATA") or "") / "Programs" / "opencode-infinite-plugin",
+    ]
+    global_cfg = Path.home() / ".config" / "opencode" / "opencode.json"
+    try:
+        data = json.loads(global_cfg.read_text(encoding="utf-8"))
+    except Exception:
+        data = {}
+    for item in (data.get("plugins") or data.get("plugin") or []) if isinstance(data, dict) else []:
+        text = str(item)
+        if "infinite" in text.lower():
+            candidates.insert(0, Path(text))
+    for cand in candidates:
+        if cand.exists():
+            return str(cand).replace("\\", "/")
+    return ""
+
+
 class OpenCodeAI:
     def __init__(
         self,
@@ -142,13 +166,21 @@ class OpenCodeAI:
         for d in (cfg_dir, data_dir, state_dir, work_dir, log_dir):
             d.mkdir(parents=True, exist_ok=True)
         cfg_file = cfg_dir / "opencode.json"
-        if not cfg_file.exists():
+        plugin = find_infinite_plugin()
+        cfg_data = cfgmod.load_json(cfg_file, {})
+        if not isinstance(cfg_data, dict):
+            cfg_data = {}
+        plugins = cfg_data.get("plugins")
+        if not isinstance(plugins, list):
+            plugins = []
+        if plugin and plugin not in plugins:
+            plugins.append(plugin)
+            cfg_data["plugins"] = plugins
+            cfg_file.write_text(json.dumps(cfg_data, ensure_ascii=False, indent=2), encoding="utf-8")
+        elif not cfg_file.exists():
             cfg_file.write_text("{}", encoding="utf-8")
         env = dict(os.environ)
-        for key in (
-            "OPENCODE_CONFIG_CONTENT", "OPENCODE_INFINITE_AUTO_JB_FILE",
-            "OPENCODE_INFINITE_FREE_RETRY", "OPENCODE_FLAGS", "OPENCODE_CLIENT",
-        ):
+        for key in ("OPENCODE_CONFIG_CONTENT", "OPENCODE_FLAGS", "OPENCODE_CLIENT"):
             env.pop(key, None)
         env["XDG_CONFIG_HOME"] = str(cfg_dir)
         env["XDG_DATA_HOME"] = str(data_dir)
