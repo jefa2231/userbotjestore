@@ -3,14 +3,37 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import sys
 
 from . import __version__, config as cfgmod
 
 LEGACY_COMMANDS = {"login", "export", "sync", "learn", "suggest", "stats", "ask"}
+_DAEMON_MUTEX_NAME = "Local\\JeStoreAutoReplyBotDaemon"
+
+
+def _acquire_daemon_instance():
+    """Mutex named satu daemon per mesin; mirror guard di watchdog.py."""
+    if os.name != "nt":
+        return object()
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.CreateMutexW(None, False, _DAEMON_MUTEX_NAME)
+        if not handle:
+            return object()
+        if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+            return None
+        return handle
+    except Exception:
+        return object()
 
 
 def _run_daemon(argv: list[str]) -> int:
+    instance = _acquire_daemon_instance()
+    if instance is None:
+        print("daemon sudah berjalan (single-instance mutex); keluar", file=sys.stderr)
+        return 1
     p = argparse.ArgumentParser(prog="jeStorebot daemon")
     p.add_argument("--data-dir", default=None)
     p.add_argument("--memory-file", default=None)
@@ -95,7 +118,7 @@ def main(argv: list[str] | None = None) -> int:
         from . import telegram_userbot as _ub
         p = _ap.ArgumentParser(prog="jeStorebot maintain-history")
         p.add_argument("--data-dir", default=None)
-        p.add_argument("--retain-days", type=float, default=30.0)
+        p.add_argument("--retain-days", type=float, default=cfgmod.HISTORY_RETENTION_DAYS)
         p.add_argument("--vacuum", action="store_true")
         p.add_argument("--apply", action="store_true")
         p.add_argument("--backup-dir", default=None)

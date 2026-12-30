@@ -1,1 +1,3 @@
+# Dependensi Python. AI memakai opencode-cli.exe + plugin infinite OpenCode
+# (bukan paket PyPI); lihat README.md bagian setup dan JESTORE_INFINITE_PLUGIN.
 telethon>=1.36,<2

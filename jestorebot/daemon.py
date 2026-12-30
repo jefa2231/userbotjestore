@@ -892,7 +892,7 @@ class AutoReplyDaemon:
                 ub.prune_history_db,
                 db_path,
                 cfgmod.HISTORY_RETENTION_DAYS,
-                vacuum=False,
+                vacuum=True,
                 dry_run=False,
                 now=ts,
                 backup=True,
